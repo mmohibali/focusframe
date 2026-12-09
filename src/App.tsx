@@ -324,6 +324,11 @@ function App() {
       <CanvasStudio
         videoPath={studioSession.videoPath}
         eventsPath={studioSession.eventsPath}
+        recommendedEncoder={hw?.recommendedEncoder ?? "libx264"}
+        onOverwroteOriginal={() => {
+          setStudioSession((prev) => (prev ? { ...prev, eventsPath: null } : null));
+          refreshRecordings();
+        }}
         onBack={() => {
           setStudioSession(null);
           refreshRecordings();
@@ -801,25 +806,33 @@ function App() {
               <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
               Recent Recordings (Click to Preview in Studio)
             </div>
-            <div className="max-h-28 overflow-y-auto space-y-1.5">
-              {recentRecordings.slice(0, 6).map((rec) => (
+            <div className="max-h-32 overflow-y-auto space-y-1.5">
+              {recentRecordings.slice(0, 8).map((rec) => (
                 <button
                   key={rec.videoPath}
-                  onClick={() =>
-                    setStudioSession({
-                      videoPath: rec.videoPath,
-                      eventsPath: rec.eventsPath,
-                    })
-                  }
+                  onClick={() => {
+                    if (rec.format === "gif") {
+                      invoke("reveal_in_explorer", { path: rec.videoPath }).catch(() => {});
+                    } else {
+                      setStudioSession({
+                        videoPath: rec.videoPath,
+                        eventsPath: rec.eventsPath,
+                      });
+                    }
+                  }}
                   className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-xs text-left cursor-pointer"
                 >
                   <span className="truncate text-zinc-200">{rec.name}</span>
                   <span className="flex items-center gap-2 shrink-0 text-[11px]">
-                    {rec.eventsPath && (
+                    {rec.isExported ? (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                        {rec.format === "gif" ? "GIF" : "Exported"}
+                      </span>
+                    ) : rec.eventsPath ? (
                       <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
                         Telemetry
                       </span>
-                    )}
+                    ) : null}
                     <span className="text-zinc-500">
                       {(rec.sizeBytes / (1024 * 1024)).toFixed(1)} MB
                     </span>

@@ -5,6 +5,7 @@ mod platform;
 
 use audio::AudioSourcesSnapshot;
 use capture::encoder_probe::{detect_hardware, HardwareProfile};
+use capture::exporter::{self, ExportConfig, ExportResult, ExportState};
 use capture::library::{self, RecordingEntry};
 use capture::recorder::{self, RecorderState, RecordingConfig, RecordingResult};
 use capture::targets::{list_capture_targets as enumerate_targets, CaptureTargetsSnapshot};
@@ -60,6 +61,37 @@ fn trigger_manual_zoom(tracker: State<'_, InputTracker>) -> Result<u64, String> 
     tracker.record_manual_zoom()
 }
 
+#[tauri::command]
+fn start_export(state: State<'_, ExportState>, config: ExportConfig) -> Result<String, String> {
+    exporter::start(&state, config)
+}
+
+#[tauri::command]
+fn push_export_frame(
+    state: State<'_, ExportState>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => exporter::write_frame(&state, bytes),
+        tauri::ipc::InvokeBody::Json(_) => Err("Expected raw binary RGBA frame bytes.".into()),
+    }
+}
+
+#[tauri::command]
+async fn finish_export(state: State<'_, ExportState>) -> Result<ExportResult, String> {
+    exporter::finish(&state)
+}
+
+#[tauri::command]
+fn cancel_export(state: State<'_, ExportState>) -> Result<(), String> {
+    exporter::cancel(&state)
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    exporter::reveal_in_explorer(path)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let input_tracker = InputTracker::spawn();
@@ -73,6 +105,7 @@ pub fn run() {
 
     builder
         .manage(RecorderState::default())
+        .manage(ExportState::default())
         .manage(input_tracker)
         .invoke_handler(tauri::generate_handler![
             probe_hardware,
@@ -82,7 +115,12 @@ pub fn run() {
             load_telemetry,
             start_recording,
             stop_recording,
-            trigger_manual_zoom
+            trigger_manual_zoom,
+            start_export,
+            push_export_frame,
+            finish_export,
+            cancel_export,
+            reveal_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -10,6 +10,8 @@ pub struct RecordingEntry {
     pub events_path: Option<String>,
     pub size_bytes: u64,
     pub modified_ms: u64,
+    pub is_exported: bool,
+    pub format: String,
 }
 
 pub fn recordings_dir() -> PathBuf {
@@ -36,7 +38,8 @@ pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !ext.eq_ignore_ascii_case("mp4") {
+        let lower_ext = ext.to_lowercase();
+        if lower_ext != "mp4" && lower_ext != "gif" {
             continue;
         }
 
@@ -46,8 +49,8 @@ pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
             .unwrap_or("recording.mp4")
             .to_string();
 
-        // Skip intermediate unmuxed temp video files
-        if name.ends_with("_video.mp4") {
+        // Skip intermediate unmuxed or temporary export files
+        if name.ends_with("_video.mp4") || name.contains("_export_tmp_") {
             continue;
         }
 
@@ -56,11 +59,13 @@ pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
             .and_then(|s| s.to_str())
             .unwrap_or_default();
         let candidate_events = dir.join(format!("{stem}.events.json"));
-        let events_path = if candidate_events.exists() {
+        let events_path = if lower_ext == "mp4" && candidate_events.exists() {
             Some(candidate_events.to_string_lossy().to_string())
         } else {
             None
         };
+
+        let is_exported = lower_ext == "gif" || name.contains("_studio_");
 
         let meta = item.metadata().ok();
         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -76,10 +81,12 @@ pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
             events_path,
             size_bytes,
             modified_ms,
+            is_exported,
+            format: lower_ext,
         });
     }
 
-    // Newest recordings first
+    // Newest files first
     entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
     Ok(entries)
 }
