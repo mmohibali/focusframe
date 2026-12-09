@@ -16,23 +16,29 @@ import {
   Keyboard,
   MousePointerClick,
   RotateCcw,
+  FolderOpen,
+  Play,
 } from "lucide-react";
 import type {
   AudioSourcesSnapshot,
   CaptureTargetsSnapshot,
   HardwareProfile,
+  RecordingEntry,
   RecordingResult,
 } from "./types/recording";
+import { CanvasStudio } from "./components/CanvasStudio";
 import "./App.css";
 
 const STORAGE_KEYS = {
   recordHotkey: "focusframe.hotkey.record",
   zoomHotkey: "focusframe.hotkey.zoom",
 };
+
 const DEFAULT_HOTKEYS = {
   record: "CommandOrControl+Shift+R",
   zoom: "CommandOrControl+Shift+Z",
 };
+
 function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
   const ignored = new Set(["Control", "Shift", "Alt", "Meta"]);
   if (ignored.has(e.key)) return null;
@@ -107,6 +113,18 @@ function App() {
   const [lastResult, setLastResult] = useState<RecordingResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const [studioSession, setStudioSession] = useState<{
+    videoPath: string;
+    eventsPath: string | null;
+  } | null>(null);
+  const [recentRecordings, setRecentRecordings] = useState<RecordingEntry[]>([]);
+
+  const refreshRecordings = () => {
+    invoke<RecordingEntry[]>("list_recordings")
+      .then((list) => setRecentRecordings(list))
+      .catch(() => {});
+  };
+
   const refreshSources = () => {
     invoke<AudioSourcesSnapshot>("list_audio_sources")
       .then((snapshot) => {
@@ -141,6 +159,7 @@ function App() {
       .finally(() => setProbing(false));
 
     refreshSources();
+    refreshRecordings();
   }, []);
 
   useEffect(() => {
@@ -234,6 +253,7 @@ function App() {
       const result = await invoke<RecordingResult>("stop_recording");
       setIsRecording(false);
       setLastResult(result);
+      refreshRecordings();
     } catch (err) {
       setError(String(err));
       setIsRecording(false);
@@ -298,6 +318,19 @@ function App() {
     const s = String(secs % 60).padStart(2, "0");
     return `${m}:${s}`;
   };
+
+  if (studioSession) {
+    return (
+      <CanvasStudio
+        videoPath={studioSession.videoPath}
+        eventsPath={studioSession.eventsPath}
+        onBack={() => {
+          setStudioSession(null);
+          refreshRecordings();
+        }}
+      />
+    );
+  }
 
   return (
     <main className="min-h-screen bg-zinc-950 text-zinc-100 p-6 flex flex-col justify-between select-none">
@@ -735,22 +768,66 @@ function App() {
         )}
 
         {lastResult && (
-          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-300 flex items-start gap-2">
-            <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-            <div>
-              <div className="font-medium">
-                Saved ({lastResult.durationSecs.toFixed(1)}s • {lastResult.audioTracks} audio{" "}
-                {lastResult.audioTracks === 1 ? "track" : "tracks"} • {lastResult.eventCount} input
-                events)
-              </div>
-              <div className="text-emerald-400/80 break-all mt-0.5">{lastResult.outputPath}</div>
-              {lastResult.eventsPath && (
-                <div className="text-indigo-300/80 break-all mt-0.5">
-                  Telemetry: {lastResult.eventsPath}
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 text-xs text-emerald-300 flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-medium">
+                  Saved ({lastResult.durationSecs.toFixed(1)}s • {lastResult.audioTracks} audio{" "}
+                  {lastResult.audioTracks === 1 ? "track" : "tracks"} • {lastResult.eventCount}{" "}
+                  events)
                 </div>
-              )}
+                <div className="text-emerald-400/80 truncate mt-0.5">{lastResult.outputPath}</div>
+              </div>
             </div>
+            <button
+              onClick={() =>
+                setStudioSession({
+                  videoPath: lastResult.outputPath,
+                  eventsPath: lastResult.eventsPath,
+                })
+              }
+              className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              Open in Studio
+            </button>
           </div>
+        )}
+
+        {recentRecordings.length > 0 && !isRecording && (
+          <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 space-y-2">
+            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+              <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
+              Recent Recordings (Click to Preview in Studio)
+            </div>
+            <div className="max-h-28 overflow-y-auto space-y-1.5">
+              {recentRecordings.slice(0, 6).map((rec) => (
+                <button
+                  key={rec.videoPath}
+                  onClick={() =>
+                    setStudioSession({
+                      videoPath: rec.videoPath,
+                      eventsPath: rec.eventsPath,
+                    })
+                  }
+                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-xs text-left cursor-pointer"
+                >
+                  <span className="truncate text-zinc-200">{rec.name}</span>
+                  <span className="flex items-center gap-2 shrink-0 text-[11px]">
+                    {rec.eventsPath && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                        Telemetry
+                      </span>
+                    )}
+                    <span className="text-zinc-500">
+                      {(rec.sizeBytes / (1024 * 1024)).toFixed(1)} MB
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </section>
         )}
       </div>
 

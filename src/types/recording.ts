@@ -65,3 +65,11 @@ export interface RecordingResult {
   durationSecs: number;
   audioTracks: number;
 }
+
+export interface RecordingEntry {
+  name: string;
+  videoPath: string;
+  eventsPath: string | null;
+  sizeBytes: number;
+  modifiedMs: number;
+}
