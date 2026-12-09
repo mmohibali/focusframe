@@ -1,14 +1,39 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+mod capture;
+
+use capture::encoder_probe::{detect_hardware, HardwareProfile};
+use capture::recorder::{self, RecorderState, RecordingConfig, RecordingResult};
+use tauri::{AppHandle, State};
+
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+async fn probe_hardware(app: AppHandle) -> HardwareProfile {
+    detect_hardware(&app).await
+}
+
+#[tauri::command]
+fn start_recording(
+    app: AppHandle,
+    state: State<'_, RecorderState>,
+    config: RecordingConfig,
+) -> Result<String, String> {
+    recorder::start(&app, &state, config)
+}
+
+#[tauri::command]
+async fn stop_recording(state: State<'_, RecorderState>) -> Result<RecordingResult, String> {
+    recorder::stop(&state).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
+        .plugin(tauri_plugin_shell::init())
+        .manage(RecorderState::default())
+        .invoke_handler(tauri::generate_handler![
+            probe_hardware,
+            start_recording,
+            stop_recording
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
