@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { register, unregisterAll } from "@tauri-apps/plugin-global-shortcut";
 import {
   Cpu,
   Film,
@@ -11,48 +12,49 @@ import {
   Volume2,
   Mic,
   RefreshCw,
+  AppWindow,
+  Keyboard,
+  MousePointerClick,
 } from "lucide-react";
+import type {
+  AudioSourcesSnapshot,
+  CaptureTargetsSnapshot,
+  HardwareProfile,
+  RecordingResult,
+} from "./types/recording";
 import "./App.css";
 
-interface EncoderOption {
-  id: string;
-  label: string;
-  isHardware: boolean;
+const STORAGE_KEYS = {
+  recordHotkey: "focusframe.hotkey.record",
+  zoomHotkey: "focusframe.hotkey.zoom",
+};
+
+function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
+  const ignored = new Set(["Control", "Shift", "Alt", "Meta"]);
+  if (ignored.has(e.key)) return null;
+
+  const parts: string[] = [];
+  if (e.ctrlKey) parts.push("CommandOrControl");
+  if (e.shiftKey) parts.push("Shift");
+  if (e.altKey) parts.push("Alt");
+
+  let key = e.key;
+  if (key.length === 1) {
+    key = key.toUpperCase();
+  } else if (key === " ") {
+    key = "Space";
+  }
+
+  // Require at least one modifier OR a function key (F1-F12)
+  const isFnKey = /^F([1-9]|1[0-2])$/.test(key);
+  if (parts.length === 0 && !isFnKey) return null;
+
+  parts.push(key);
+  return parts.join("+");
 }
 
-interface CaptureOption {
-  id: string;
-  label: string;
-}
-
-interface HardwareProfile {
-  recommendedEncoder: string;
-  availableEncoders: EncoderOption[];
-  recommendedCapture: string;
-  availableCaptures: CaptureOption[];
-}
-
-interface AudioDeviceInfo {
-  id: string;
-  name: string;
-  isDefault: boolean;
-}
-
-interface AudioAppInfo {
-  pid: number;
-  name: string;
-  windowTitle: string;
-}
-
-interface AudioSourcesSnapshot {
-  microphones: AudioDeviceInfo[];
-  apps: AudioAppInfo[];
-}
-
-interface RecordingResult {
-  outputPath: string;
-  durationSecs: number;
-  audioTracks: number;
+function prettyShortcut(shortcut: string): string {
+  return shortcut.replace("CommandOrControl", "Ctrl");
 }
 
 function App() {
@@ -61,6 +63,14 @@ function App() {
   const [selectedEncoder, setSelectedEncoder] = useState("");
   const [selectedCapture, setSelectedCapture] = useState("");
 
+  // Capture target (Monitor vs Specific Window)
+  const [targets, setTargets] = useState<CaptureTargetsSnapshot>({ monitors: [], windows: [] });
+  const [targetKind, setTargetKind] = useState<"monitor" | "window">("monitor");
+  const [selectedMonitorIdx, setSelectedMonitorIdx] = useState(0);
+  const [selectedWindowHwnd, setSelectedWindowHwnd] = useState<number | null>(null);
+  const [hideCursor, setHideCursor] = useState(false);
+
+  // Audio routing
   const [audioSources, setAudioSources] = useState<AudioSourcesSnapshot>({
     microphones: [],
     apps: [],
@@ -71,6 +81,17 @@ function App() {
   const [micEnabled, setMicEnabled] = useState(false);
   const [selectedMicId, setSelectedMicId] = useState("");
 
+  // Keybinds
+  const [recordHotkey, setRecordHotkey] = useState(
+    () => localStorage.getItem(STORAGE_KEYS.recordHotkey) || "CommandOrControl+Shift+R"
+  );
+  const [zoomHotkey, setZoomHotkey] = useState(
+    () => localStorage.getItem(STORAGE_KEYS.zoomHotkey) || "CommandOrControl+Shift+Z"
+  );
+  const [bindingField, setBindingField] = useState<"record" | "zoom" | null>(null);
+  const [hotkeyStatus, setHotkeyStatus] = useState<string | null>(null);
+
+  // Core capture settings
   const [mode, setMode] = useState<"creator" | "gameplay">("creator");
   const [fps, setFps] = useState<30 | 60>(60);
   const [quality, setQuality] = useState<"low" | "balanced" | "high">("balanced");
@@ -78,10 +99,11 @@ function App() {
   const [isRecording, setIsRecording] = useState(false);
   const [isFinalizing, setIsFinalizing] = useState(false);
   const [elapsed, setElapsed] = useState(0);
+  const [zoomMarkers, setZoomMarkers] = useState(0);
   const [lastResult, setLastResult] = useState<RecordingResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const refreshAudioSources = () => {
+  const refreshSources = () => {
     invoke<AudioSourcesSnapshot>("list_audio_sources")
       .then((snapshot) => {
         setAudioSources(snapshot);
@@ -89,6 +111,16 @@ function App() {
           if (prev && snapshot.microphones.some((m) => m.id === prev)) return prev;
           const def = snapshot.microphones.find((m) => m.isDefault) ?? snapshot.microphones[0];
           return def ? def.id : "";
+        });
+      })
+      .catch((err) => setError(String(err)));
+
+    invoke<CaptureTargetsSnapshot>("list_capture_targets")
+      .then((snap) => {
+        setTargets(snap);
+        setSelectedWindowHwnd((prev) => {
+          if (prev && snap.windows.some((w) => w.hwnd === prev)) return prev;
+          return snap.windows[0]?.hwnd ?? null;
         });
       })
       .catch((err) => setError(String(err)));
@@ -104,7 +136,7 @@ function App() {
       .catch((err) => setError(String(err)))
       .finally(() => setProbing(false));
 
-    refreshAudioSources();
+    refreshSources();
   }, []);
 
   useEffect(() => {
@@ -112,6 +144,34 @@ function App() {
     const id = window.setInterval(() => setElapsed((prev) => prev + 1), 1000);
     return () => window.clearInterval(id);
   }, [isRecording]);
+
+  // Capture new keybind when user clicks a keybind button
+  useEffect(() => {
+    if (!bindingField) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === "Escape") {
+        setBindingField(null);
+        return;
+      }
+      const combo = formatKeyEventToShortcut(e);
+      if (!combo) return;
+
+      if (bindingField === "record") {
+        setRecordHotkey(combo);
+        localStorage.setItem(STORAGE_KEYS.recordHotkey, combo);
+      } else {
+        setZoomHotkey(combo);
+        localStorage.setItem(STORAGE_KEYS.zoomHotkey, combo);
+      }
+      setBindingField(null);
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [bindingField]);
 
   const activeEncoder = hw?.availableEncoders.find((e) => e.id === selectedEncoder);
 
@@ -122,14 +182,19 @@ function App() {
   };
 
   async function handleStart() {
-    if (!hw || !selectedEncoder || !selectedCapture) return;
+    if (!hw || !selectedEncoder || !selectedCapture || isRecording || isFinalizing) return;
     if (desktopAudioMode === "apps" && selectedAppPids.length === 0) {
       setError("Select at least one running app, or switch Desktop Audio to Full System / Off.");
+      return;
+    }
+    if (targetKind === "window" && !selectedWindowHwnd) {
+      setError("Select an open window to record, or switch back to Full Display.");
       return;
     }
 
     setError(null);
     setLastResult(null);
+    setZoomMarkers(0);
     try {
       await invoke<string>("start_recording", {
         config: {
@@ -138,6 +203,12 @@ function App() {
           mode,
           encoder: selectedEncoder,
           captureMethod: selectedCapture,
+          hideCursor,
+          target: {
+            kind: targetKind,
+            monitorIndex: selectedMonitorIdx,
+            windowHwnd: targetKind === "window" ? selectedWindowHwnd : null,
+          },
           audio: {
             desktopMode: desktopAudioMode,
             appPids: desktopAudioMode === "apps" ? selectedAppPids : [],
@@ -153,6 +224,7 @@ function App() {
   }
 
   async function handleStop() {
+    if (!isRecording || isFinalizing) return;
     setIsFinalizing(true);
     try {
       const result = await invoke<RecordingResult>("stop_recording");
@@ -165,6 +237,57 @@ function App() {
       setIsFinalizing(false);
     }
   }
+
+  async function handleManualZoom() {
+    if (!isRecording) return;
+    try {
+      await invoke<number>("trigger_manual_zoom");
+      setZoomMarkers((prev) => prev + 1);
+    } catch {
+      // Ignore if recording already ended
+    }
+  }
+
+  // Keep fresh callbacks in a ref so global shortcuts never read stale React state
+  const handlersRef = useRef({ handleStart, handleStop, handleManualZoom, isRecording });
+  handlersRef.current = { handleStart, handleStop, handleManualZoom, isRecording };
+
+  useEffect(() => {
+    if (bindingField) return; // Pause registration while user is typing a new shortcut
+
+    let cancelled = false;
+    (async () => {
+      try {
+        await unregisterAll();
+        if (cancelled) return;
+
+        await register(recordHotkey, (event) => {
+          if (event.state === "Pressed") {
+            if (handlersRef.current.isRecording) {
+              handlersRef.current.handleStop();
+            } else {
+              handlersRef.current.handleStart();
+            }
+          }
+        });
+
+        if (zoomHotkey !== recordHotkey) {
+          await register(zoomHotkey, (event) => {
+            if (event.state === "Pressed") {
+              handlersRef.current.handleManualZoom();
+            }
+          });
+        }
+        setHotkeyStatus(null);
+      } catch (err) {
+        setHotkeyStatus(`Shortcut conflict: ${String(err)}`);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [recordHotkey, zoomHotkey, bindingField]);
 
   const formatTime = (secs: number) => {
     const m = String(Math.floor(secs / 60)).padStart(2, "0");
@@ -229,9 +352,103 @@ function App() {
               Gameplay Mode
             </div>
             <p className="text-xs text-zinc-400 mt-1">
-              Low-overhead 60fps GPU capture straight to MP4
+              Low-overhead 60fps GPU capture + manual zoom keybind
             </p>
           </button>
+        </section>
+
+        {/* Capture Target (Display or Specific Window) */}
+        <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+              <AppWindow className="w-3.5 h-3.5 text-indigo-400" />
+              Capture Source
+            </span>
+            <button
+              disabled={isRecording}
+              onClick={refreshSources}
+              className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              Refresh Windows &amp; Audio
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              disabled={isRecording}
+              onClick={() => setTargetKind("monitor")}
+              className={`py-1.5 px-3 rounded-lg text-xs font-medium border flex items-center justify-center gap-1.5 ${
+                targetKind === "monitor"
+                  ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                  : "bg-zinc-950 text-zinc-400 border-zinc-800"
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              Full Display
+            </button>
+            <button
+              disabled={isRecording}
+              onClick={() => setTargetKind("window")}
+              className={`py-1.5 px-3 rounded-lg text-xs font-medium border flex items-center justify-center gap-1.5 ${
+                targetKind === "window"
+                  ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                  : "bg-zinc-950 text-zinc-400 border-zinc-800"
+              }`}
+            >
+              <AppWindow className="w-3.5 h-3.5" />
+              Specific Window
+            </button>
+          </div>
+
+          {targetKind === "monitor" ? (
+            <select
+              disabled={isRecording}
+              value={selectedMonitorIdx}
+              onChange={(e) => setSelectedMonitorIdx(Number(e.target.value))}
+              className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-600"
+            >
+              {targets.monitors.map((mon) => (
+                <option key={mon.index} value={mon.index}>
+                  {mon.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="space-y-1">
+              <select
+                disabled={isRecording}
+                value={selectedWindowHwnd ?? ""}
+                onChange={(e) => setSelectedWindowHwnd(Number(e.target.value))}
+                className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-zinc-600"
+              >
+                {targets.windows.length === 0 ? (
+                  <option value="">No visible windows detected</option>
+                ) : (
+                  targets.windows.map((w) => (
+                    <option key={w.hwnd} value={w.hwnd}>
+                      [{w.processName}] {w.title} ({w.width}×{w.height})
+                    </option>
+                  ))
+                )}
+              </select>
+              <p className="text-[11px] text-zinc-500">
+                Uses GPU region cropping (keep the target window visible on screen while recording).
+              </p>
+            </div>
+          )}
+
+          <label className="flex items-center gap-2 pt-1 text-xs text-zinc-300 cursor-pointer">
+            <input
+              type="checkbox"
+              disabled={isRecording}
+              checked={hideCursor}
+              onChange={(e) => setHideCursor(e.target.checked)}
+              className="accent-indigo-500"
+            />
+            <MousePointerClick className="w-3.5 h-3.5 text-indigo-400" />
+            Hide OS cursor in raw video (use smooth Studio cursor + click ripples later)
+          </label>
         </section>
 
         {/* Video Settings */}
@@ -328,14 +545,6 @@ function App() {
               <Volume2 className="w-3.5 h-3.5 text-indigo-400" />
               Audio Routing (WASAPI)
             </span>
-            <button
-              disabled={isRecording}
-              onClick={refreshAudioSources}
-              className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
-            >
-              <RefreshCw className="w-3 h-3" />
-              Refresh
-            </button>
           </div>
 
           <div className="grid grid-cols-3 gap-2">
@@ -371,7 +580,7 @@ function App() {
                 placeholder="Filter open apps (e.g. Edge, Discord, game)..."
                 className="w-full rounded-lg bg-zinc-950 border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-500 focus:outline-none focus:border-zinc-600"
               />
-              <div className="max-h-36 overflow-y-auto rounded-lg bg-zinc-950 border border-zinc-800 p-1.5 space-y-1">
+              <div className="max-h-32 overflow-y-auto rounded-lg bg-zinc-950 border border-zinc-800 p-1.5 space-y-1">
                 {audioSources.apps
                   .filter((app) => {
                     const q = appSearch.trim().toLowerCase();
@@ -405,9 +614,6 @@ function App() {
                     );
                   })}
               </div>
-              <p className="text-[11px] text-zinc-500">
-                Windows isolates audio per app process (individual tabs inside the same browser share one audio process).
-              </p>
             </div>
           )}
 
@@ -444,6 +650,48 @@ function App() {
           </div>
         </section>
 
+        {/* Global Keybinds */}
+        <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 space-y-2.5">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+            <Keyboard className="w-3.5 h-3.5 text-emerald-400" />
+            Global Keybinds (works inside games &amp; minimized)
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div className="flex items-center justify-between bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
+              <span className="text-xs text-zinc-400">Start / Stop</span>
+              <button
+                disabled={isRecording}
+                onClick={() => setBindingField(bindingField === "record" ? null : "record")}
+                className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer ${
+                  bindingField === "record"
+                    ? "bg-indigo-500/20 border-indigo-400 text-indigo-200 animate-pulse"
+                    : "bg-zinc-900 border-zinc-700 text-zinc-200 hover:border-zinc-500"
+                }`}
+              >
+                {bindingField === "record" ? "Press keys..." : prettyShortcut(recordHotkey)}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2">
+              <span className="text-xs text-zinc-400">Zoom Marker</span>
+              <button
+                disabled={isRecording}
+                onClick={() => setBindingField(bindingField === "zoom" ? null : "zoom")}
+                className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer ${
+                  bindingField === "zoom"
+                    ? "bg-indigo-500/20 border-indigo-400 text-indigo-200 animate-pulse"
+                    : "bg-zinc-900 border-zinc-700 text-zinc-200 hover:border-zinc-500"
+                }`}
+              >
+                {bindingField === "zoom" ? "Press keys..." : prettyShortcut(zoomHotkey)}
+              </button>
+            </div>
+          </div>
+
+          {hotkeyStatus && <p className="text-[11px] text-amber-400">{hotkeyStatus}</p>}
+        </section>
+
         {error && (
           <div className="rounded-xl bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300">
             {error}
@@ -456,11 +704,15 @@ function App() {
             <div>
               <div className="font-medium">
                 Saved ({lastResult.durationSecs.toFixed(1)}s • {lastResult.audioTracks} audio{" "}
-                {lastResult.audioTracks === 1 ? "track" : "tracks"})
+                {lastResult.audioTracks === 1 ? "track" : "tracks"} • {lastResult.eventCount} input
+                events)
               </div>
-              <div className="text-emerald-400/80 break-all mt-0.5">
-                {lastResult.outputPath}
-              </div>
+              <div className="text-emerald-400/80 break-all mt-0.5">{lastResult.outputPath}</div>
+              {lastResult.eventsPath && (
+                <div className="text-indigo-300/80 break-all mt-0.5">
+                  Telemetry: {lastResult.eventsPath}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -475,7 +727,7 @@ function App() {
             className="w-full py-3 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white font-medium text-sm flex items-center justify-center gap-2 transition cursor-pointer"
           >
             <Circle className="w-4 h-4 fill-current" />
-            Start Recording
+            Start Recording ({prettyShortcut(recordHotkey)})
           </button>
         ) : (
           <button
@@ -484,7 +736,9 @@ function App() {
             className="w-full py-3 rounded-xl bg-zinc-100 hover:bg-white disabled:opacity-60 text-zinc-950 font-medium text-sm flex items-center justify-center gap-2 transition cursor-pointer"
           >
             <Square className="w-4 h-4 fill-current text-red-600" />
-            {isFinalizing ? "Muxing audio & finalizing..." : `Stop Recording (${formatTime(elapsed)})`}
+            {isFinalizing
+              ? "Muxing audio & saving telemetry..."
+              : `Stop Recording (${formatTime(elapsed)})${zoomMarkers > 0 ? ` • ${zoomMarkers} zoom markers` : ""}`}
           </button>
         )}
       </footer>
