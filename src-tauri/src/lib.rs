@@ -5,6 +5,7 @@ mod platform;
 
 use audio::AudioSourcesSnapshot;
 use capture::encoder_probe::{detect_hardware, HardwareProfile};
+use capture::library::{self, RecordingEntry};
 use capture::recorder::{self, RecorderState, RecordingConfig, RecordingResult};
 use capture::targets::{list_capture_targets as enumerate_targets, CaptureTargetsSnapshot};
 use input::tracker::InputTracker;
@@ -23,6 +24,16 @@ fn list_audio_sources() -> Result<AudioSourcesSnapshot, String> {
 #[tauri::command]
 fn list_capture_targets() -> CaptureTargetsSnapshot {
     enumerate_targets()
+}
+
+#[tauri::command]
+fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
+    library::list_recordings()
+}
+
+#[tauri::command]
+fn load_telemetry(events_path: String) -> Result<String, String> {
+    library::load_telemetry(events_path)
 }
 
 #[tauri::command]
@@ -67,6 +78,8 @@ pub fn run() {
             probe_hardware,
             list_audio_sources,
             list_capture_targets,
+            list_recordings,
+            load_telemetry,
             start_recording,
             stop_recording,
             trigger_manual_zoom
