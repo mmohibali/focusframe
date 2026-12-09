@@ -72,4 +72,12 @@ export interface RecordingEntry {
   eventsPath: string | null;
   sizeBytes: number;
   modifiedMs: number;
+  isExported: boolean;
+  format: "mp4" | "gif" | string;
+}
+
+export interface ExportResult {
+  outputPath: string;
+  sizeBytes: number;
+  overwroteOriginal: boolean;
 }

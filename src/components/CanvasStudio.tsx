@@ -3,7 +3,10 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import {
   ArrowLeft,
   Check,
+  CheckCircle2,
   Crosshair,
+  Download,
+  FolderOpen,
   MousePointer2,
   Move,
   Palette,
@@ -14,8 +17,10 @@ import {
   RotateCcw,
   Sparkles,
   Trash2,
+  X,
   ZoomIn,
 } from "lucide-react";
+import type { ExportResult } from "../types/recording";
 import type { SpringConfig, TelemetryTrack, ZoomKeyframe } from "../types/telemetry";
 import {
   BACKGROUND_PRESETS,
@@ -38,6 +43,8 @@ import { renderStudioFrame } from "../engine/canvasRenderer";
 interface CanvasStudioProps {
   videoPath: string;
   eventsPath: string | null;
+  recommendedEncoder: string;
+  onOverwroteOriginal: () => void;
   onBack: () => void;
 }
 
@@ -159,7 +166,37 @@ function presetPreviewCss(preset: (typeof BACKGROUND_PRESETS)[number]): string {
   return preset.colors[0] ?? "#09090b";
 }
 
-export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProps) {
+function seekVideoDeterministic(video: HTMLVideoElement, targetSec: number): Promise<void> {
+  return new Promise((resolve) => {
+    const safeTarget = Math.max(0, Math.min(Math.max(0, video.duration - 0.004), targetSec));
+    if (Math.abs(video.currentTime - safeTarget) < 0.0005 && video.readyState >= 2) {
+      resolve();
+      return;
+    }
+
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      video.removeEventListener("seeked", onSeeked);
+      window.clearTimeout(timer);
+      resolve();
+    };
+    const onSeeked = () => finish();
+    const timer = window.setTimeout(finish, 1500);
+
+    video.addEventListener("seeked", onSeeked, { once: true });
+    video.currentTime = safeTarget;
+  });
+}
+
+export function CanvasStudio({
+  videoPath,
+  eventsPath,
+  recommendedEncoder,
+  onOverwroteOriginal,
+  onBack,
+}: CanvasStudioProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -192,6 +229,19 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   const [hoverHandle, setHoverHandle] = useState<BoxHandle | null>(null);
   const boxDragRef = useRef<BoxDragState | null>(null);
   const frameMoveRef = useRef<FrameMoveDragState | null>(null);
+
+  // Phase 8 Export modal & pipeline state
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportFormat, setExportFormat] = useState<"mp4" | "gif">("mp4");
+  const [exportFps, setExportFps] = useState<number>(60);
+  const [exportEncoder, setExportEncoder] = useState<string>(recommendedEncoder || "libx264");
+  const [overwriteOriginal, setOverwriteOriginal] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(0);
+  const [exportStatus, setExportStatus] = useState("");
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  const cancelExportRef = useRef(false);
 
   const videoSrc = useMemo(() => convertFileSrc(videoPath), [videoPath]);
   const fileName = useMemo(
@@ -267,12 +317,16 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   const selectedKfRef = useRef(selectedKeyframe);
   selectedKfRef.current = selectedKeyframe;
 
+  const isExportingRef = useRef(isExporting);
+  isExportingRef.current = isExporting;
+
   const setInteractionMode = (next: CanvasInteractionMode) => {
     canvasModeRef.current = next;
     setCanvasMode(next);
   };
 
   const drawAtTime = (tMs: number) => {
+    if (isExportingRef.current) return;
     const video = videoRef.current;
     const canvas = canvasRef.current;
     if (!video || !canvas || video.readyState < 2 || video.videoWidth === 0) return;
@@ -389,7 +443,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
       ripples,
     });
 
-    // Draw dashed emerald move guide around the video window when in moveFrame mode
     if (mode === "moveFrame") {
       const frame = computeVideoFrameRect(
         canvas.width,
@@ -417,7 +470,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
 
     const tick = () => {
       const video = videoRef.current;
-      if (video && !video.paused && !video.ended) {
+      if (video && !video.paused && !video.ended && !isExportingRef.current) {
         const tMs = video.currentTime * 1000;
         setCurrentMs(tMs);
         drawAtTime(tMs);
@@ -433,17 +486,17 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying]);
 
-  // Redraw immediately when paused and user edits keyframes, physics, style, or canvas mode
   useEffect(() => {
-    if (!isPlaying) {
+    if (!isPlaying && !isExporting) {
       drawAtTime(currentMs);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bakedTrack, bakedCursor, style, canvasMode, selectedKeyframe]);
 
-  // Spacebar play/pause (safe with focused buttons) + Esc/Enter to exit canvas interaction mode
+  // Spacebar play/pause + Esc/Enter to exit canvas interaction mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (exportOpen) return;
       const el = e.target as HTMLElement | null;
       const isTextInput =
         el instanceof HTMLTextAreaElement ||
@@ -465,7 +518,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [exportOpen]);
 
   // Handle timeline drag to resize or move a zoom block
   useEffect(() => {
@@ -526,6 +579,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   }, [dragState, effectiveDurationMs]);
 
   function togglePlay() {
+    if (isExportingRef.current) return;
     const video = videoRef.current;
     if (!video) return;
     if (video.paused || video.ended) {
@@ -540,7 +594,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
           setIsPlaying(true);
         })
         .catch((err) => {
-          // Benign interruption when pause/seek happens before play() settles
           if (err && typeof err === "object" && "name" in err && err.name === "AbortError") {
             return;
           }
@@ -553,6 +606,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   }
 
   function seekToMs(tMs: number) {
+    if (isExportingRef.current) return;
     const clamped = Math.max(0, Math.min(effectiveDurationMs, tMs));
     const video = videoRef.current;
     if (video) {
@@ -563,7 +617,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   }
 
   function handleTimelineClick(e: React.MouseEvent<HTMLDivElement>) {
-    if (dragState) return;
+    if (dragState || isExporting) return;
     const rect = timelineRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0) return;
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
@@ -688,6 +742,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   }
 
   function handleCanvasPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
+    if (isExporting) return;
     if (canvasMode === "none") {
       togglePlay();
       return;
@@ -710,14 +765,15 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
           grabOffsetY: pt.canvasPxY - pt.frame.y,
         };
       } else {
-        // Click outside video window: center window on pointer and allow immediate dragging
         const grabOffsetX = pt.frame.width / 2;
         const grabOffsetY = pt.frame.height / 2;
         frameMoveRef.current = { grabOffsetX, grabOffsetY };
         const slackX = pt.canvasW - pt.frame.width;
         const slackY = pt.canvasH - pt.frame.height;
-        const nextX = slackX > 1 ? Math.max(0, Math.min(1, (pt.canvasPxX - grabOffsetX) / slackX)) : 0.5;
-        const nextY = slackY > 1 ? Math.max(0, Math.min(1, (pt.canvasPxY - grabOffsetY) / slackY)) : 0.5;
+        const nextX =
+          slackX > 1 ? Math.max(0, Math.min(1, (pt.canvasPxX - grabOffsetX) / slackX)) : 0.5;
+        const nextY =
+          slackY > 1 ? Math.max(0, Math.min(1, (pt.canvasPxY - grabOffsetY) / slackY)) : 0.5;
         setStyle((prev) => ({
           ...prev,
           frameAlignX: Math.round(nextX * 100) / 100,
@@ -787,7 +843,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   }
 
   function handleCanvasPointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (canvasMode === "none") return;
+    if (canvasMode === "none" || isExporting) return;
 
     const pt = pointerToCanvasAndFrame(e);
     if (!pt) return;
@@ -891,6 +947,119 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     }
   }
 
+  // Deterministic frame-by-frame Canvas -> Raw RGBA IPC -> FFmpeg pipe export
+  async function handleRunExport() {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.duration <= 0) {
+      setExportError("Video is still loading. Wait a moment and try again.");
+      return;
+    }
+
+    video.pause();
+    setIsPlaying(false);
+    setInteractionMode("none");
+    setExportError(null);
+    setExportResult(null);
+    setExportProgress(0);
+    setExportStatus("Starting FFmpeg encoder...");
+    setIsExporting(true);
+    isExportingRef.current = true;
+    cancelExportRef.current = false;
+
+    const prevTimeSec = video.currentTime;
+    const totalDurationMs = video.duration * 1000;
+    const dims = resolveCanvasDimensions(video.videoWidth, video.videoHeight, style.aspectRatio);
+    const totalFrames = Math.max(1, Math.ceil((totalDurationMs / 1000) * exportFps));
+
+    const exportCanvas = document.createElement("canvas");
+    exportCanvas.width = dims.width;
+    exportCanvas.height = dims.height;
+    const exportCtx = exportCanvas.getContext("2d", { willReadFrequently: true });
+
+    if (!exportCtx) {
+      setExportError("Unable to initialize 2D export canvas.");
+      setIsExporting(false);
+      isExportingRef.current = false;
+      return;
+    }
+
+    try {
+      await invoke<string>("start_export", {
+        config: {
+          sourceVideoPath: videoPath,
+          sourceEventsPath: eventsPath,
+          width: dims.width,
+          height: dims.height,
+          fps: exportFps,
+          format: exportFormat,
+          encoder: exportEncoder,
+          overwriteOriginal: exportFormat === "mp4" && overwriteOriginal,
+        },
+      });
+
+      const events = telemetry?.events ?? [];
+
+      for (let i = 0; i < totalFrames; i++) {
+        if (cancelExportRef.current) {
+          setExportStatus("Cancelling export...");
+          await invoke("cancel_export");
+          setExportStatus("");
+          return;
+        }
+
+        const tMs = Math.min(totalDurationMs - 4, (i / exportFps) * 1000);
+        await seekVideoDeterministic(video, tMs / 1000);
+
+        const cam = sampleCameraAt(bakedTrack, tMs);
+        const cursor = style.showCustomCursor
+          ? sampleCursorStateAt(bakedCursor, tMs)
+          : null;
+        const ripples = style.showClickRipples ? getActiveRipples(events, tMs) : [];
+
+        renderStudioFrame(exportCtx, video, dims.width, dims.height, cam, style, {
+          cursor,
+          ripples,
+        });
+
+        const imgData = exportCtx.getImageData(0, 0, dims.width, dims.height);
+        await invoke("push_export_frame", imgData.data.buffer);
+
+        const pct = Math.round(((i + 1) / totalFrames) * 100);
+        setExportProgress(pct);
+        setExportStatus(`Rendering frame ${i + 1} / ${totalFrames} (${pct}%)`);
+
+        // Yield every few frames so UI progress bar and Cancel button stay responsive
+        if (i % 4 === 0) {
+          await new Promise((r) => window.setTimeout(r, 0));
+        }
+      }
+
+      setExportStatus(
+        exportFormat === "gif"
+          ? "Building color palette & finalizing GIF..."
+          : "Muxing audio & finalizing MP4..."
+      );
+
+      const res = await invoke<ExportResult>("finish_export");
+      setExportResult(res);
+      setExportStatus("Export complete!");
+
+      if (res.overwroteOriginal) {
+        onOverwroteOriginal();
+        setVideoReloadKey((k) => k + 1);
+      }
+    } catch (err) {
+      await invoke("cancel_export").catch(() => {});
+      setExportError(String(err));
+    } finally {
+      setIsExporting(false);
+      isExportingRef.current = false;
+      if (!cancelExportRef.current && videoRef.current) {
+        videoRef.current.currentTime = prevTimeSec;
+      }
+    }
+  }
+
   const clickEvents = useMemo(
     () =>
       (telemetry?.events ?? []).filter(
@@ -908,17 +1077,20 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
       ? "cursor-move"
       : "cursor-pointer";
 
+  const hasHardwareOption = recommendedEncoder && recommendedEncoder !== "libx264";
+
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col select-none">
       {/* Studio Top Bar */}
       <header className="flex items-center justify-between px-5 py-3 border-b border-zinc-800 bg-zinc-900/60">
         <div className="flex items-center gap-3 min-w-0">
           <button
+            disabled={isExporting}
             onClick={() => {
               videoRef.current?.pause();
               onBack();
             }}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-200 cursor-pointer shrink-0"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 disabled:opacity-40 text-xs text-zinc-200 cursor-pointer shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             Recorder
@@ -934,9 +1106,10 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
 
         <div className="flex items-center gap-2 shrink-0">
           <button
+            disabled={isExporting}
             onClick={handleResetAll}
             title="Reset all zoom, spring, layout, and visual style settings"
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-300 cursor-pointer"
+            className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 disabled:opacity-40 text-xs text-zinc-300 cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
             Reset All
@@ -945,6 +1118,21 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
             <ZoomIn className="w-3.5 h-3.5" />
             {canvasMode === "zoomFrame" ? "1.00× (Framing)" : `${liveScale.toFixed(2)}×`}
           </span>
+          <button
+            disabled={isExporting}
+            onClick={() => {
+              videoRef.current?.pause();
+              setIsPlaying(false);
+              setExportError(null);
+              setExportResult(null);
+              setExportProgress(0);
+              setExportOpen(true);
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-xs font-medium text-white cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            Export
+          </button>
         </div>
       </header>
 
@@ -952,10 +1140,10 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_310px] min-h-0">
         {/* Video Canvas Preview */}
         <div className="flex flex-col items-center justify-center p-5 bg-zinc-950 relative overflow-hidden">
-          {/* Keep off-screen 1x1 (NOT display:none) so WebView2 never suspends the hardware video decoder */}
           <video
             key={videoReloadKey}
             ref={videoRef}
+            crossOrigin="anonymous"
             src={videoSrc}
             playsInline
             preload="auto"
@@ -973,7 +1161,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
             onEnded={() => setIsPlaying(false)}
             onError={(e) => {
               const mediaErr = e.currentTarget.error;
-              // Code 1 = MEDIA_ERR_ABORTED (transient during reload/seek)
               if (mediaErr && mediaErr.code === 1) return;
               setIsPlaying(false);
               setLoadError("Video stream interrupted. Click Reload Video to recover.");
@@ -1044,7 +1231,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
 
         {/* Right Controls Sidebar */}
         <aside className="border-l border-zinc-800 bg-zinc-900/40 flex flex-col min-h-0">
-          {/* Inspector Tabs */}
           <div className="grid grid-cols-2 border-b border-zinc-800 p-2 gap-1.5">
             <button
               onClick={() => {
@@ -1287,7 +1473,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
               </>
             ) : (
               <>
-                {/* Canvas Aspect Ratio */}
                 <div className="space-y-1.5">
                   <label className="block text-xs font-medium text-zinc-300">
                     Canvas Aspect Ratio
@@ -1311,7 +1496,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                   </div>
                 </div>
 
-                {/* Backdrop Presets */}
                 <div className="space-y-2 pt-2 border-t border-zinc-800">
                   <label className="block text-xs font-medium text-zinc-300">
                     Canvas Backdrop
@@ -1345,7 +1529,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                   </div>
                 </div>
 
-                {/* Video Window Size, Corners, Shadow */}
                 <div className="space-y-3 pt-2 border-t border-zinc-800">
                   <div className="space-y-1">
                     <div className="flex justify-between text-xs">
@@ -1410,7 +1593,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                   </div>
                 </div>
 
-                {/* Video Window Placement (Overlay Layouts) */}
                 <div className="space-y-2.5 pt-3 border-t border-zinc-800">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-medium text-zinc-300">
@@ -1431,7 +1613,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                     </button>
                   </div>
 
-                  {/* 3x3 Quick Snap Grid + Fine X/Y Sliders */}
                   <div className="flex items-center gap-3">
                     <div className="grid grid-cols-3 gap-1 p-1.5 rounded-lg bg-zinc-950 border border-zinc-800 shrink-0">
                       {ALIGN_GRID.map((cell) => {
@@ -1508,15 +1689,8 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                       </div>
                     </div>
                   </div>
-
-                  {style.paddingPct === 0 && style.aspectRatio === "auto" && (
-                    <p className="text-[10px] text-zinc-500">
-                      Increase Frame Padding or select 16:9 Canvas to create side space for overlays.
-                    </p>
-                  )}
                 </div>
 
-                {/* Custom Smoothed Cursor */}
                 <div className="space-y-2.5 pt-3 border-t border-zinc-800">
                   <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
                     <input
@@ -1556,16 +1730,8 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                       />
                     </div>
                   )}
-
-                  {telemetry && !telemetry.cursorHidden && style.showCustomCursor && (
-                    <p className="text-[10px] text-amber-400/90">
-                      Tip: This clip recorded the OS cursor. Enable &ldquo;Hide OS cursor&rdquo;
-                      in Recorder for a single crisp Studio cursor.
-                    </p>
-                  )}
                 </div>
 
-                {/* Click Ripples */}
                 <div className="space-y-2.5 pt-3 border-t border-zinc-800">
                   <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
                     <input
@@ -1608,8 +1774,9 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-3">
             <button
+              disabled={isExporting}
               onClick={togglePlay}
-              className="w-8 h-8 rounded-lg bg-zinc-100 hover:bg-white text-zinc-950 flex items-center justify-center cursor-pointer"
+              className="w-8 h-8 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 text-zinc-950 flex items-center justify-center cursor-pointer"
             >
               {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
             </button>
@@ -1634,7 +1801,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
           </div>
         </div>
 
-        {/* Scrubbable Track with Draggable Zoom Blocks */}
         <div
           ref={timelineRef}
           onClick={handleTimelineClick}
@@ -1727,6 +1893,225 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
           />
         </div>
       </footer>
+
+      {/* Phase 8 Export Modal */}
+      {exportOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-zinc-900 border border-zinc-800 shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <div className="flex items-center gap-2">
+                <Download className="w-4 h-4 text-indigo-400" />
+                <h3 className="text-sm font-semibold">Export Studio Video</h3>
+              </div>
+              {!isExporting && (
+                <button
+                  onClick={() => setExportOpen(false)}
+                  className="p-1 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            {/* Format */}
+            <div className="space-y-1.5">
+              <label className="block text-xs text-zinc-400">Output Format</label>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  disabled={isExporting}
+                  onClick={() => {
+                    setExportFormat("mp4");
+                    setExportFps(60);
+                  }}
+                  className={`py-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                    exportFormat === "mp4"
+                      ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                      : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                  }`}
+                >
+                  MP4 Video (H.264 + Audio)
+                </button>
+                <button
+                  disabled={isExporting}
+                  onClick={() => {
+                    setExportFormat("gif");
+                    setExportFps(20);
+                    setOverwriteOriginal(false);
+                  }}
+                  className={`py-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                    exportFormat === "gif"
+                      ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                      : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                  }`}
+                >
+                  GIF Animation (Web / Docs)
+                </button>
+              </div>
+            </div>
+
+            {/* Frame Rate */}
+            <div className="space-y-1.5">
+              <label className="block text-xs text-zinc-400">Export Frame Rate</label>
+              <div className="grid grid-cols-2 gap-2">
+                {(exportFormat === "mp4" ? [30, 60] : [15, 20]).map((rate) => (
+                  <button
+                    key={rate}
+                    disabled={isExporting}
+                    onClick={() => setExportFps(rate)}
+                    className={`py-1.5 rounded-lg text-xs font-medium border cursor-pointer ${
+                      exportFps === rate
+                        ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                        : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                    }`}
+                  >
+                    {rate} FPS
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* MP4 Encoder + Save Strategy */}
+            {exportFormat === "mp4" && (
+              <>
+                <div className="space-y-1.5">
+                  <label className="block text-xs text-zinc-400">Video Encoder</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    {hasHardwareOption && (
+                      <button
+                        disabled={isExporting}
+                        onClick={() => setExportEncoder(recommendedEncoder)}
+                        className={`py-1.5 px-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                          exportEncoder === recommendedEncoder
+                            ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                            : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                        }`}
+                      >
+                        Hardware ({recommendedEncoder})
+                      </button>
+                    )}
+                    <button
+                      disabled={isExporting}
+                      onClick={() => setExportEncoder("libx264")}
+                      className={`py-1.5 px-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                        !hasHardwareOption ? "col-span-2" : ""
+                      } ${
+                        exportEncoder === "libx264"
+                          ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                          : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                      }`}
+                    >
+                      x264 Software (Universal)
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs text-zinc-400">Save Destination</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      disabled={isExporting}
+                      onClick={() => setOverwriteOriginal(false)}
+                      className={`py-1.5 px-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                        !overwriteOriginal
+                          ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                          : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                      }`}
+                    >
+                      Save Separate File
+                    </button>
+                    <button
+                      disabled={isExporting}
+                      onClick={() => setOverwriteOriginal(true)}
+                      className={`py-1.5 px-2 rounded-lg text-xs font-medium border cursor-pointer ${
+                        overwriteOriginal
+                          ? "bg-amber-500/20 text-amber-200 border-amber-400"
+                          : "bg-zinc-950 text-zinc-400 border-zinc-800"
+                      }`}
+                    >
+                      Overwrite Original
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-zinc-500">
+                    {overwriteOriginal
+                      ? "Replaces the original MP4 and removes its old telemetry so it won't double-zoom if reopened."
+                      : "Creates a new *_studio.mp4 file and preserves your raw capture + telemetry for future edits."}
+                  </p>
+                </div>
+              </>
+            )}
+
+            {/* Progress Bar */}
+            {isExporting && (
+              <div className="space-y-1.5 pt-1">
+                <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
+                  <div
+                    style={{ width: `${exportProgress}%` }}
+                    className="h-full bg-indigo-500 transition-all duration-100"
+                  />
+                </div>
+                <p className="text-xs font-mono text-zinc-300">{exportStatus}</p>
+              </div>
+            )}
+
+            {exportError && (
+              <div className="rounded-lg bg-red-500/10 border border-red-500/30 p-3 text-xs text-red-300">
+                {exportError}
+              </div>
+            )}
+
+            {exportResult && !isExporting && (
+              <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 p-3 space-y-2 text-xs text-emerald-300">
+                <div className="flex items-center gap-2 font-medium">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  Exported ({(exportResult.sizeBytes / (1024 * 1024)).toFixed(2)} MB)
+                </div>
+                <div className="text-emerald-400/80 break-all">{exportResult.outputPath}</div>
+                <button
+                  onClick={() =>
+                    invoke("reveal_in_explorer", { path: exportResult.outputPath }).catch(
+                      () => {}
+                    )
+                  }
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Show in File Explorer
+                </button>
+              </div>
+            )}
+
+            {/* Modal Actions */}
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-800">
+              {isExporting ? (
+                <button
+                  onClick={() => {
+                    cancelExportRef.current = true;
+                  }}
+                  className="px-4 py-2 rounded-lg bg-red-600/20 hover:bg-red-600/30 border border-red-500/40 text-xs font-medium text-red-200 cursor-pointer"
+                >
+                  Cancel Export
+                </button>
+              ) : (
+                <>
+                  <button
+                    onClick={() => setExportOpen(false)}
+                    className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200 cursor-pointer"
+                  >
+                    Close
+                  </button>
+                  <button
+                    onClick={handleRunExport}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Start Export
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
