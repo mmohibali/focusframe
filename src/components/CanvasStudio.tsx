@@ -4,17 +4,35 @@ import {
   ArrowLeft,
   Check,
   Crosshair,
+  MousePointer2,
+  Move,
+  Palette,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   Sparkles,
   Trash2,
   ZoomIn,
 } from "lucide-react";
 import type { SpringConfig, TelemetryTrack, ZoomKeyframe } from "../types/telemetry";
+import {
+  BACKGROUND_PRESETS,
+  DEFAULT_STUDIO_STYLE,
+  RIPPLE_SWATCHES,
+  type CanvasAspectRatio,
+  type StudioStyleConfig,
+} from "../types/studio";
 import { buildZoomKeyframes, clampCameraTarget } from "../engine/zoomCluster";
 import { bakeCameraTrack, sampleCameraAt, sampleCursorAt } from "../engine/springCamera";
+import {
+  bakeCursorTrack,
+  computeVideoFrameRect,
+  getActiveRipples,
+  resolveCanvasDimensions,
+  sampleCursorStateAt,
+} from "../engine/visualEffects";
 import { renderStudioFrame } from "../engine/canvasRenderer";
 
 interface CanvasStudioProps {
@@ -29,9 +47,30 @@ const SPRING_PRESETS: Record<"snappy" | "balanced" | "cinematic", SpringConfig> 
   cinematic: { stiffness: 110, damping: 22, mass: 1.15 },
 };
 
+const ASPECT_OPTIONS: { id: CanvasAspectRatio; label: string }[] = [
+  { id: "auto", label: "Auto" },
+  { id: "16:9", label: "16:9" },
+  { id: "9:16", label: "9:16" },
+  { id: "1:1", label: "1:1" },
+];
+
+const ALIGN_GRID = [
+  { label: "Top Left", x: 0, y: 0 },
+  { label: "Top Center", x: 0.5, y: 0 },
+  { label: "Top Right", x: 1, y: 0 },
+  { label: "Middle Left", x: 0, y: 0.5 },
+  { label: "Center", x: 0.5, y: 0.5 },
+  { label: "Middle Right", x: 1, y: 0.5 },
+  { label: "Bottom Left", x: 0, y: 1 },
+  { label: "Bottom Center", x: 0.5, y: 1 },
+  { label: "Bottom Right", x: 1, y: 1 },
+];
+
 const MIN_KEYFRAME_MS = 300;
 const MIN_SEGMENT_SCALE = 1.2;
 const MAX_SEGMENT_SCALE = 3.0;
+
+type CanvasInteractionMode = "none" | "zoomFrame" | "moveFrame";
 
 interface TimelineDragState {
   id: string;
@@ -45,12 +84,15 @@ type BoxHandle = "move" | "tl" | "tr" | "bl" | "br";
 
 interface BoxDragState {
   handle: BoxHandle;
-  /** Offset from box center when moving */
   offsetX: number;
   offsetY: number;
-  /** Opposite corner kept fixed while resizing */
   anchorX: number;
   anchorY: number;
+}
+
+interface FrameMoveDragState {
+  grabOffsetX: number;
+  grabOffsetY: number;
 }
 
 function getNormalizedBox(kf: ZoomKeyframe) {
@@ -66,11 +108,12 @@ function hitTestBox(
   mx: number,
   my: number,
   kf: ZoomKeyframe,
-  rect: DOMRect
+  framePixelW: number,
+  framePixelH: number
 ): BoxHandle | null {
   const box = getNormalizedBox(kf);
-  const tolX = 14 / Math.max(1, rect.width);
-  const tolY = 14 / Math.max(1, rect.height);
+  const tolX = 14 / Math.max(1, framePixelW);
+  const tolY = 14 / Math.max(1, framePixelH);
 
   const near = (px: number, py: number) =>
     Math.abs(mx - px) <= tolX && Math.abs(my - py) <= tolY;
@@ -109,6 +152,13 @@ function formatTimecode(ms: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${tenths}`;
 }
 
+function presetPreviewCss(preset: (typeof BACKGROUND_PRESETS)[number]): string {
+  if (preset.kind === "gradient") {
+    return `linear-gradient(${preset.angleDeg ?? 135}deg, ${preset.colors.join(", ")})`;
+  }
+  return preset.colors[0] ?? "#09090b";
+}
+
 export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -116,11 +166,15 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
 
   const [telemetry, setTelemetry] = useState<TelemetryTrack | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [videoReloadKey, setVideoReloadKey] = useState(0);
 
   const [durationMs, setDurationMs] = useState(0);
   const [currentMs, setCurrentMs] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [liveScale, setLiveScale] = useState(1);
+
+  // Sidebar tab
+  const [activeTab, setActiveTab] = useState<"zoom" | "style">("zoom");
 
   // Global zoom & spring settings
   const [zoomScale, setZoomScale] = useState(1.8);
@@ -128,12 +182,16 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   const [springPreset, setSpringPreset] = useState<"snappy" | "balanced" | "cinematic">("balanced");
   const [keyframes, setKeyframes] = useState<ZoomKeyframe[]>([]);
 
-  // Per-keyframe selection, timeline drag, and canvas viewfinder drag
+  // Phase 7 Visual Polish & Layout settings
+  const [style, setStyle] = useState<StudioStyleConfig>(DEFAULT_STUDIO_STYLE);
+
+  // Per-keyframe selection, timeline drag, and canvas interaction mode
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [pickingTarget, setPickingTarget] = useState(false);
+  const [canvasMode, setCanvasMode] = useState<CanvasInteractionMode>("none");
   const [dragState, setDragState] = useState<TimelineDragState | null>(null);
   const [hoverHandle, setHoverHandle] = useState<BoxHandle | null>(null);
   const boxDragRef = useRef<BoxDragState | null>(null);
+  const frameMoveRef = useRef<FrameMoveDragState | null>(null);
 
   const videoSrc = useMemo(() => convertFileSrc(videoPath), [videoPath]);
   const fileName = useMemo(
@@ -151,7 +209,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     setTelemetry(null);
     setLoadError(null);
     setSelectedId(null);
-    setPickingTarget(false);
+    setCanvasMode("none");
 
     if (!eventsPath) {
       setKeyframes([]);
@@ -164,6 +222,10 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
         setTelemetry(parsed);
         const defaultManual = parsed.mode === "gameplay";
         setManualOnly(defaultManual);
+        setStyle((prev) => ({
+          ...prev,
+          showCustomCursor: parsed.cursorHidden,
+        }));
         setKeyframes(
           buildZoomKeyframes(parsed, {
             zoomScale: 1.8,
@@ -176,61 +238,101 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
 
   const effectiveDurationMs = Math.max(durationMs, telemetry?.durationMs ?? 0, 1000);
 
-  // Bake deterministic 60 FPS spring camera track
+  // Bake deterministic 60 FPS spring camera & smoothed cursor tracks
   const bakedTrack = useMemo(
     () => bakeCameraTrack(effectiveDurationMs, keyframes, SPRING_PRESETS[springPreset], 60),
     [effectiveDurationMs, keyframes, springPreset]
   );
 
+  const bakedCursor = useMemo(
+    () => bakeCursorTrack(effectiveDurationMs, telemetry?.events ?? [], 60),
+    [effectiveDurationMs, telemetry]
+  );
+
   const bakedRef = useRef(bakedTrack);
   bakedRef.current = bakedTrack;
 
-  const pickingRef = useRef(pickingTarget);
-  pickingRef.current = pickingTarget;
+  const bakedCursorRef = useRef(bakedCursor);
+  bakedCursorRef.current = bakedCursor;
+
+  const styleRef = useRef(style);
+  styleRef.current = style;
+
+  const telemetryRef = useRef(telemetry);
+  telemetryRef.current = telemetry;
+
+  const canvasModeRef = useRef(canvasMode);
+  canvasModeRef.current = canvasMode;
 
   const selectedKfRef = useRef(selectedKeyframe);
   selectedKfRef.current = selectedKeyframe;
 
+  const setInteractionMode = (next: CanvasInteractionMode) => {
+    canvasModeRef.current = next;
+    setCanvasMode(next);
+  };
+
   const drawAtTime = (tMs: number) => {
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    if (!video || !canvas || video.readyState < 2) return;
+    if (!video || !canvas || video.readyState < 2 || video.videoWidth === 0) return;
 
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
+    const currentStyle = styleRef.current;
+    const dims = resolveCanvasDimensions(
+      video.videoWidth,
+      video.videoHeight,
+      currentStyle.aspectRatio
+    );
+
+    if (canvas.width !== dims.width || canvas.height !== dims.height) {
+      canvas.width = dims.width;
+      canvas.height = dims.height;
     }
 
-    const isPicking = pickingRef.current && selectedKfRef.current !== null;
+    const mode = canvasModeRef.current;
+    const isFramingZoom = mode === "zoomFrame" && selectedKfRef.current !== null;
 
-    if (isPicking && selectedKfRef.current) {
-      // Full 1.0x frame with draggable/resizable viewfinder overlay
-      renderStudioFrame(ctx, video, canvas.width, canvas.height, { scale: 1, x: 0.5, y: 0.5 });
+    if (isFramingZoom && selectedKfRef.current) {
+      renderStudioFrame(
+        ctx,
+        video,
+        canvas.width,
+        canvas.height,
+        { scale: 1, x: 0.5, y: 0.5 },
+        currentStyle
+      );
+
+      const frame = computeVideoFrameRect(
+        canvas.width,
+        canvas.height,
+        video.videoWidth,
+        video.videoHeight,
+        currentStyle.paddingPct,
+        currentStyle.frameAlignX,
+        currentStyle.frameAlignY
+      );
 
       const kf = selectedKfRef.current;
       const box = getNormalizedBox(kf);
-      const boxX = box.x * canvas.width;
-      const boxY = box.y * canvas.height;
-      const boxW = box.w * canvas.width;
-      const boxH = box.h * canvas.height;
+      const boxX = frame.x + box.x * frame.width;
+      const boxY = frame.y + box.y * frame.height;
+      const boxW = box.w * frame.width;
+      const boxH = box.h * frame.height;
 
-      // Dim outside the zoom viewport
       ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
-      ctx.fillRect(0, 0, canvas.width, boxY);
-      ctx.fillRect(0, boxY + boxH, canvas.width, canvas.height - (boxY + boxH));
-      ctx.fillRect(0, boxY, boxX, boxH);
-      ctx.fillRect(boxX + boxW, boxY, canvas.width - (boxX + boxW), boxH);
+      ctx.fillRect(frame.x, frame.y, frame.width, boxY - frame.y);
+      ctx.fillRect(frame.x, boxY + boxH, frame.width, frame.y + frame.height - (boxY + boxH));
+      ctx.fillRect(frame.x, boxY, boxX - frame.x, boxH);
+      ctx.fillRect(boxX + boxW, boxY, frame.x + frame.width - (boxX + boxW), boxH);
 
-      // Viewfinder border
       const lw = Math.max(2, canvas.width * 0.0022);
       ctx.strokeStyle = "#818cf8";
       ctx.lineWidth = lw;
       ctx.strokeRect(boxX, boxY, boxW, boxH);
 
-      // Rule-of-thirds subtle guide inside box
       ctx.strokeStyle = "rgba(129, 140, 248, 0.25)";
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -244,7 +346,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
       ctx.lineTo(boxX + boxW, boxY + (2 * boxH) / 3);
       ctx.stroke();
 
-      // 4 draggable corner handles
       const handleSize = Math.max(10, canvas.width * 0.011);
       const corners = [
         [boxX, boxY],
@@ -260,7 +361,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
         ctx.strokeRect(cx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
       }
 
-      // Live scale label inside top-left of box
       const fontSize = Math.max(12, Math.round(canvas.width * 0.013));
       ctx.font = `600 ${fontSize}px ui-monospace, SFMono-Regular, monospace`;
       const label = `${kf.scale.toFixed(2)}×`;
@@ -277,7 +377,37 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     }
 
     const cam = sampleCameraAt(bakedRef.current, tMs);
-    renderStudioFrame(ctx, video, canvas.width, canvas.height, cam);
+    const cursor = currentStyle.showCustomCursor
+      ? sampleCursorStateAt(bakedCursorRef.current, tMs)
+      : null;
+    const ripples = currentStyle.showClickRipples
+      ? getActiveRipples(telemetryRef.current?.events ?? [], tMs)
+      : [];
+
+    renderStudioFrame(ctx, video, canvas.width, canvas.height, cam, currentStyle, {
+      cursor,
+      ripples,
+    });
+
+    // Draw dashed emerald move guide around the video window when in moveFrame mode
+    if (mode === "moveFrame") {
+      const frame = computeVideoFrameRect(
+        canvas.width,
+        canvas.height,
+        video.videoWidth,
+        video.videoHeight,
+        currentStyle.paddingPct,
+        currentStyle.frameAlignX,
+        currentStyle.frameAlignY
+      );
+      ctx.save();
+      ctx.strokeStyle = "#34d399";
+      ctx.lineWidth = Math.max(2, canvas.width * 0.0022);
+      ctx.setLineDash([10, 6]);
+      ctx.strokeRect(frame.x, frame.y, frame.width, frame.height);
+      ctx.restore();
+    }
+
     setLiveScale(cam.scale);
   };
 
@@ -303,24 +433,32 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying]);
 
-  // Redraw immediately when paused and user edits keyframes, physics, or picker mode
+  // Redraw immediately when paused and user edits keyframes, physics, style, or canvas mode
   useEffect(() => {
     if (!isPlaying) {
       drawAtTime(currentMs);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bakedTrack, pickingTarget, selectedKeyframe]);
+  }, [bakedTrack, bakedCursor, style, canvasMode, selectedKeyframe]);
 
-  // Spacebar play/pause + Esc/Enter to finish framing
+  // Spacebar play/pause (safe with focused buttons) + Esc/Enter to exit canvas interaction mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code === "Space" && !(e.target instanceof HTMLInputElement)) {
+      const el = e.target as HTMLElement | null;
+      const isTextInput =
+        el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLInputElement && el.type === "text");
+
+      if (e.code === "Space" && !isTextInput) {
+        if (e.repeat) return;
         e.preventDefault();
+        if (el instanceof HTMLButtonElement) {
+          el.blur();
+        }
         togglePlay();
       } else if (e.key === "Escape" || e.key === "Enter") {
-        if (pickingRef.current) {
-          pickingRef.current = false;
-          setPickingTarget(false);
+        if (canvasModeRef.current !== "none") {
+          setInteractionMode("none");
         }
       }
     };
@@ -392,9 +530,22 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     if (!video) return;
     if (video.paused || video.ended) {
       if (video.ended) video.currentTime = 0;
-      pickingRef.current = false;
-      setPickingTarget(false);
-      video.play().then(() => setIsPlaying(true)).catch((err) => setLoadError(String(err)));
+      if (canvasModeRef.current === "zoomFrame") {
+        setInteractionMode("none");
+      }
+      video
+        .play()
+        .then(() => {
+          setLoadError(null);
+          setIsPlaying(true);
+        })
+        .catch((err) => {
+          // Benign interruption when pause/seek happens before play() settles
+          if (err && typeof err === "object" && "name" in err && err.name === "AbortError") {
+            return;
+          }
+          setLoadError(String(err));
+        });
     } else {
       video.pause();
       setIsPlaying(false);
@@ -441,7 +592,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   function handleManualOnlyToggle(checked: boolean) {
     setManualOnly(checked);
     setSelectedId(null);
-    setPickingTarget(false);
+    setInteractionMode("none");
     if (!telemetry) return;
     setKeyframes(
       buildZoomKeyframes(telemetry, {
@@ -456,8 +607,12 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     setZoomScale(1.8);
     setSpringPreset("balanced");
     setManualOnly(defaultManual);
+    setStyle({
+      ...DEFAULT_STUDIO_STYLE,
+      showCustomCursor: telemetry?.cursorHidden ?? false,
+    });
     setSelectedId(null);
-    setPickingTarget(false);
+    setInteractionMode("none");
 
     if (!telemetry) {
       setKeyframes([]);
@@ -492,128 +647,212 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     });
   }
 
-  // Interactive viewfinder drag & corner resize on the full 1.0x canvas
+  function pointerToCanvasAndFrame(e: React.PointerEvent<HTMLCanvasElement>) {
+    const canvas = canvasRef.current;
+    const video = videoRef.current;
+    if (!canvas || !video || canvas.width <= 0 || canvas.height <= 0) return null;
+
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const canvasPxX = ((e.clientX - rect.left) / rect.width) * canvas.width;
+    const canvasPxY = ((e.clientY - rect.top) / rect.height) * canvas.height;
+
+    const frame = computeVideoFrameRect(
+      canvas.width,
+      canvas.height,
+      video.videoWidth,
+      video.videoHeight,
+      style.paddingPct,
+      style.frameAlignX,
+      style.frameAlignY
+    );
+
+    const mx = Math.max(0, Math.min(1, (canvasPxX - frame.x) / Math.max(1, frame.width)));
+    const my = Math.max(0, Math.min(1, (canvasPxY - frame.y) / Math.max(1, frame.height)));
+
+    const frameDomW = (frame.width / canvas.width) * rect.width;
+    const frameDomH = (frame.height / canvas.height) * rect.height;
+
+    return {
+      canvasPxX,
+      canvasPxY,
+      canvasW: canvas.width,
+      canvasH: canvas.height,
+      frame,
+      mx,
+      my,
+      frameDomW,
+      frameDomH,
+    };
+  }
+
   function handleCanvasPointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (!pickingTarget || !selectedKeyframe) {
+    if (canvasMode === "none") {
       togglePlay();
       return;
     }
 
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const pt = pointerToCanvasAndFrame(e);
+    if (!pt) return;
 
-    const mx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const my = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    if (canvasMode === "moveFrame") {
+      e.currentTarget.setPointerCapture(e.pointerId);
+      const inside =
+        pt.canvasPxX >= pt.frame.x &&
+        pt.canvasPxX <= pt.frame.x + pt.frame.width &&
+        pt.canvasPxY >= pt.frame.y &&
+        pt.canvasPxY <= pt.frame.y + pt.frame.height;
 
-    const hit = hitTestBox(mx, my, selectedKeyframe, rect);
-    const box = getNormalizedBox(selectedKeyframe);
+      if (inside) {
+        frameMoveRef.current = {
+          grabOffsetX: pt.canvasPxX - pt.frame.x,
+          grabOffsetY: pt.canvasPxY - pt.frame.y,
+        };
+      } else {
+        // Click outside video window: center window on pointer and allow immediate dragging
+        const grabOffsetX = pt.frame.width / 2;
+        const grabOffsetY = pt.frame.height / 2;
+        frameMoveRef.current = { grabOffsetX, grabOffsetY };
+        const slackX = pt.canvasW - pt.frame.width;
+        const slackY = pt.canvasH - pt.frame.height;
+        const nextX = slackX > 1 ? Math.max(0, Math.min(1, (pt.canvasPxX - grabOffsetX) / slackX)) : 0.5;
+        const nextY = slackY > 1 ? Math.max(0, Math.min(1, (pt.canvasPxY - grabOffsetY) / slackY)) : 0.5;
+        setStyle((prev) => ({
+          ...prev,
+          frameAlignX: Math.round(nextX * 100) / 100,
+          frameAlignY: Math.round(nextY * 100) / 100,
+        }));
+      }
+      return;
+    }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (canvasMode === "zoomFrame" && selectedKeyframe) {
+      const hit = hitTestBox(pt.mx, pt.my, selectedKeyframe, pt.frameDomW, pt.frameDomH);
+      const box = getNormalizedBox(selectedKeyframe);
 
-    if (hit === "move") {
-      boxDragRef.current = {
-        handle: "move",
-        offsetX: mx - selectedKeyframe.x,
-        offsetY: my - selectedKeyframe.y,
-        anchorX: 0,
-        anchorY: 0,
-      };
-    } else if (hit === "tl") {
-      boxDragRef.current = {
-        handle: "tl",
-        offsetX: 0,
-        offsetY: 0,
-        anchorX: box.x + box.w,
-        anchorY: box.y + box.h,
-      };
-    } else if (hit === "tr") {
-      boxDragRef.current = {
-        handle: "tr",
-        offsetX: 0,
-        offsetY: 0,
-        anchorX: box.x,
-        anchorY: box.y + box.h,
-      };
-    } else if (hit === "bl") {
-      boxDragRef.current = {
-        handle: "bl",
-        offsetX: 0,
-        offsetY: 0,
-        anchorX: box.x + box.w,
-        anchorY: box.y,
-      };
-    } else if (hit === "br") {
-      boxDragRef.current = {
-        handle: "br",
-        offsetX: 0,
-        offsetY: 0,
-        anchorX: box.x,
-        anchorY: box.y,
-      };
-    } else {
-      // Clicked outside the box: snap box center here and allow immediate dragging
-      setSelectedTarget(mx, my);
-      boxDragRef.current = {
-        handle: "move",
-        offsetX: 0,
-        offsetY: 0,
-        anchorX: 0,
-        anchorY: 0,
-      };
+      e.currentTarget.setPointerCapture(e.pointerId);
+
+      if (hit === "move") {
+        boxDragRef.current = {
+          handle: "move",
+          offsetX: pt.mx - selectedKeyframe.x,
+          offsetY: pt.my - selectedKeyframe.y,
+          anchorX: 0,
+          anchorY: 0,
+        };
+      } else if (hit === "tl") {
+        boxDragRef.current = {
+          handle: "tl",
+          offsetX: 0,
+          offsetY: 0,
+          anchorX: box.x + box.w,
+          anchorY: box.y + box.h,
+        };
+      } else if (hit === "tr") {
+        boxDragRef.current = {
+          handle: "tr",
+          offsetX: 0,
+          offsetY: 0,
+          anchorX: box.x,
+          anchorY: box.y + box.h,
+        };
+      } else if (hit === "bl") {
+        boxDragRef.current = {
+          handle: "bl",
+          offsetX: 0,
+          offsetY: 0,
+          anchorX: box.x + box.w,
+          anchorY: box.y,
+        };
+      } else if (hit === "br") {
+        boxDragRef.current = {
+          handle: "br",
+          offsetX: 0,
+          offsetY: 0,
+          anchorX: box.x,
+          anchorY: box.y,
+        };
+      } else {
+        setSelectedTarget(pt.mx, pt.my);
+        boxDragRef.current = {
+          handle: "move",
+          offsetX: 0,
+          offsetY: 0,
+          anchorX: 0,
+          anchorY: 0,
+        };
+      }
     }
   }
 
   function handleCanvasPointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (!pickingTarget || !selectedKeyframe) return;
+    if (canvasMode === "none") return;
 
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const pt = pointerToCanvasAndFrame(e);
+    if (!pt) return;
 
-    const mx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const my = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
-
-    const active = boxDragRef.current;
-    if (!active) {
-      setHoverHandle(hitTestBox(mx, my, selectedKeyframe, rect));
+    if (canvasMode === "moveFrame") {
+      const move = frameMoveRef.current;
+      if (!move) return;
+      const slackX = pt.canvasW - pt.frame.width;
+      const slackY = pt.canvasH - pt.frame.height;
+      const nextX =
+        slackX > 1
+          ? Math.max(0, Math.min(1, (pt.canvasPxX - move.grabOffsetX) / slackX))
+          : 0.5;
+      const nextY =
+        slackY > 1
+          ? Math.max(0, Math.min(1, (pt.canvasPxY - move.grabOffsetY) / slackY))
+          : 0.5;
+      setStyle((prev) => ({
+        ...prev,
+        frameAlignX: Math.round(nextX * 100) / 100,
+        frameAlignY: Math.round(nextY * 100) / 100,
+      }));
       return;
     }
 
-    if (active.handle === "move") {
-      setSelectedTarget(mx - active.offsetX, my - active.offsetY);
-      return;
-    }
+    if (canvasMode === "zoomFrame" && selectedKeyframe) {
+      const active = boxDragRef.current;
+      if (!active) {
+        setHoverHandle(hitTestBox(pt.mx, pt.my, selectedKeyframe, pt.frameDomW, pt.frameDomH));
+        return;
+      }
 
-    // Aspect-locked opposite-corner resize
-    const minSize = 1 / MAX_SEGMENT_SCALE;
-    const maxScaleSize = 1 / MIN_SEGMENT_SCALE;
-    const { anchorX: ax, anchorY: ay } = active;
+      if (active.handle === "move") {
+        setSelectedTarget(pt.mx - active.offsetX, pt.my - active.offsetY);
+        return;
+      }
 
-    if (active.handle === "br") {
-      const maxSize = Math.max(minSize, Math.min(maxScaleSize, 1 - ax, 1 - ay));
-      const size = Math.max(minSize, Math.min(maxSize, Math.max(mx - ax, my - ay)));
-      setSelectedTarget(ax + size / 2, ay + size / 2, 1 / size);
-    } else if (active.handle === "tl") {
-      const maxSize = Math.max(minSize, Math.min(maxScaleSize, ax, ay));
-      const size = Math.max(minSize, Math.min(maxSize, Math.max(ax - mx, ay - my)));
-      setSelectedTarget(ax - size / 2, ay - size / 2, 1 / size);
-    } else if (active.handle === "tr") {
-      const maxSize = Math.max(minSize, Math.min(maxScaleSize, 1 - ax, ay));
-      const size = Math.max(minSize, Math.min(maxSize, Math.max(mx - ax, ay - my)));
-      setSelectedTarget(ax + size / 2, ay - size / 2, 1 / size);
-    } else if (active.handle === "bl") {
-      const maxSize = Math.max(minSize, Math.min(maxScaleSize, ax, 1 - ay));
-      const size = Math.max(minSize, Math.min(maxSize, Math.max(ax - mx, my - ay)));
-      setSelectedTarget(ax - size / 2, ay + size / 2, 1 / size);
+      const minSize = 1 / MAX_SEGMENT_SCALE;
+      const maxScaleSize = 1 / MIN_SEGMENT_SCALE;
+      const { anchorX: ax, anchorY: ay } = active;
+
+      if (active.handle === "br") {
+        const maxSize = Math.max(minSize, Math.min(maxScaleSize, 1 - ax, 1 - ay));
+        const size = Math.max(minSize, Math.min(maxSize, Math.max(pt.mx - ax, pt.my - ay)));
+        setSelectedTarget(ax + size / 2, ay + size / 2, 1 / size);
+      } else if (active.handle === "tl") {
+        const maxSize = Math.max(minSize, Math.min(maxScaleSize, ax, ay));
+        const size = Math.max(minSize, Math.min(maxSize, Math.max(ax - pt.mx, ay - pt.my)));
+        setSelectedTarget(ax - size / 2, ay - size / 2, 1 / size);
+      } else if (active.handle === "tr") {
+        const maxSize = Math.max(minSize, Math.min(maxScaleSize, 1 - ax, ay));
+        const size = Math.max(minSize, Math.min(maxSize, Math.max(pt.mx - ax, ay - pt.my)));
+        setSelectedTarget(ax + size / 2, ay - size / 2, 1 / size);
+      } else if (active.handle === "bl") {
+        const maxSize = Math.max(minSize, Math.min(maxScaleSize, ax, 1 - ay));
+        const size = Math.max(minSize, Math.min(maxSize, Math.max(ax - pt.mx, pt.my - ay)));
+        setSelectedTarget(ax - size / 2, ay + size / 2, 1 / size);
+      }
     }
   }
 
   function handleCanvasPointerUp(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (boxDragRef.current) {
+    if (boxDragRef.current || frameMoveRef.current) {
       boxDragRef.current = null;
+      frameMoveRef.current = null;
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
@@ -648,7 +887,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
     setKeyframes((prev) => prev.filter((kf) => kf.id !== id));
     if (selectedId === id) {
       setSelectedId(null);
-      setPickingTarget(false);
+      if (canvasMode === "zoomFrame") setInteractionMode("none");
     }
   }
 
@@ -661,6 +900,13 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
   );
 
   const playheadPct = effectiveDurationMs > 0 ? (currentMs / effectiveDurationMs) * 100 : 0;
+
+  const canvasCursorClass =
+    canvasMode === "zoomFrame"
+      ? cursorForHandle(hoverHandle)
+      : canvasMode === "moveFrame"
+      ? "cursor-move"
+      : "cursor-pointer";
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100 flex flex-col select-none">
@@ -687,44 +933,73 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            onClick={handleResetAll}
+            title="Reset all zoom, spring, layout, and visual style settings"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-xs text-zinc-300 cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset All
+          </button>
           <span className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-indigo-500/15 border border-indigo-500/40 text-xs font-mono text-indigo-300">
             <ZoomIn className="w-3.5 h-3.5" />
-            {pickingTarget ? "1.00× (Framing)" : `${liveScale.toFixed(2)}×`}
+            {canvasMode === "zoomFrame" ? "1.00× (Framing)" : `${liveScale.toFixed(2)}×`}
           </span>
         </div>
       </header>
 
-      {/* Main Stage + Inspector */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_300px] min-h-0">
+      {/* Main Stage + Tabbed Inspector */}
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[1fr_310px] min-h-0">
         {/* Video Canvas Preview */}
         <div className="flex flex-col items-center justify-center p-5 bg-zinc-950 relative overflow-hidden">
+          {/* Keep off-screen 1x1 (NOT display:none) so WebView2 never suspends the hardware video decoder */}
           <video
+            key={videoReloadKey}
             ref={videoRef}
             src={videoSrc}
             playsInline
             preload="auto"
-            className="hidden"
+            className="fixed -left-[9999px] top-0 w-px h-px opacity-0 pointer-events-none"
             onLoadedMetadata={(e) => {
               const v = e.currentTarget;
               setDurationMs(v.duration * 1000);
             }}
-            onLoadedData={() => drawAtTime(0)}
+            onLoadedData={() => {
+              setLoadError(null);
+              drawAtTime(currentMs);
+            }}
+            onCanPlay={() => setLoadError(null)}
             onSeeked={() => drawAtTime((videoRef.current?.currentTime ?? 0) * 1000)}
             onEnded={() => setIsPlaying(false)}
-            onError={() =>
-              setLoadError("Unable to load MP4 into Studio. Verify assetProtocol is enabled.")
-            }
+            onError={(e) => {
+              const mediaErr = e.currentTarget.error;
+              // Code 1 = MEDIA_ERR_ABORTED (transient during reload/seek)
+              if (mediaErr && mediaErr.code === 1) return;
+              setIsPlaying(false);
+              setLoadError("Video stream interrupted. Click Reload Video to recover.");
+            }}
           />
 
-          {pickingTarget && (
-            <div className="mb-2 flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/20 border border-indigo-400/60 text-xs text-indigo-200">
-              <span>Drag the box to pan • Drag corners to resize</span>
+          {canvasMode !== "none" && (
+            <div
+              className={`mb-2 flex items-center gap-2 px-3 py-1 rounded-full border text-xs ${
+                canvasMode === "moveFrame"
+                  ? "bg-emerald-500/20 border-emerald-400/60 text-emerald-200"
+                  : "bg-indigo-500/20 border-indigo-400/60 text-indigo-200"
+              }`}
+            >
+              <span>
+                {canvasMode === "moveFrame"
+                  ? "Drag the video window anywhere inside the canvas"
+                  : "Drag the box to pan • Drag corners to resize"}
+              </span>
               <button
-                onClick={() => {
-                  pickingRef.current = false;
-                  setPickingTarget(false);
-                }}
-                className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-500 hover:bg-indigo-400 text-white text-[11px] font-medium cursor-pointer"
+                onClick={() => setInteractionMode("none")}
+                className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-white text-[11px] font-medium cursor-pointer ${
+                  canvasMode === "moveFrame"
+                    ? "bg-emerald-600 hover:bg-emerald-500"
+                    : "bg-indigo-500 hover:bg-indigo-400"
+                }`}
               >
                 <Check className="w-3 h-3" />
                 Done
@@ -734,7 +1009,11 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
 
           <div
             className={`w-full max-w-4xl aspect-video bg-black rounded-xl border overflow-hidden flex items-center justify-center shadow-2xl ${
-              pickingTarget ? "border-indigo-400 ring-2 ring-indigo-500/40" : "border-zinc-800"
+              canvasMode === "zoomFrame"
+                ? "border-indigo-400 ring-2 ring-indigo-500/40"
+                : canvasMode === "moveFrame"
+                ? "border-emerald-400 ring-2 ring-emerald-500/40"
+                : "border-zinc-800"
             }`}
           >
             <canvas
@@ -742,251 +1021,583 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
               onPointerDown={handleCanvasPointerDown}
               onPointerMove={handleCanvasPointerMove}
               onPointerUp={handleCanvasPointerUp}
-              className={`max-w-full max-h-full object-contain touch-none ${
-                pickingTarget ? cursorForHandle(hoverHandle) : "cursor-pointer"
-              }`}
+              className={`max-w-full max-h-full object-contain touch-none ${canvasCursorClass}`}
             />
           </div>
 
           {loadError && (
-            <div className="mt-3 rounded-lg bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-300">
-              {loadError}
+            <div className="mt-3 flex items-center gap-3 rounded-lg bg-red-500/10 border border-red-500/30 px-3 py-2 text-xs text-red-300">
+              <span>{loadError}</span>
+              <button
+                onClick={() => {
+                  setLoadError(null);
+                  setVideoReloadKey((k) => k + 1);
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-red-500/20 hover:bg-red-500/30 text-red-100 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Reload Video
+              </button>
             </div>
           )}
         </div>
 
         {/* Right Controls Sidebar */}
-        <aside className="border-l border-zinc-800 bg-zinc-900/40 p-4 space-y-4 overflow-y-auto">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-xs font-semibold text-zinc-200">
-              <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-              Auto-Zoom Physics
-            </span>
+        <aside className="border-l border-zinc-800 bg-zinc-900/40 flex flex-col min-h-0">
+          {/* Inspector Tabs */}
+          <div className="grid grid-cols-2 border-b border-zinc-800 p-2 gap-1.5">
             <button
-              onClick={handleResetAll}
-              title="Reset zoom strength, spring feel, and keyframes to defaults"
-              className="flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-200 cursor-pointer"
+              onClick={() => {
+                setActiveTab("zoom");
+                if (canvasMode === "moveFrame") setInteractionMode("none");
+              }}
+              className={`py-1.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer ${
+                activeTab === "zoom"
+                  ? "bg-zinc-100 text-zinc-950"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900"
+              }`}
             >
-              <RotateCcw className="w-3 h-3" />
-              Reset All
+              <Sparkles className="w-3.5 h-3.5" />
+              Zoom &amp; Motion
+            </button>
+            <button
+              onClick={() => {
+                setActiveTab("style");
+                if (canvasMode === "zoomFrame") setInteractionMode("none");
+              }}
+              className={`py-1.5 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer ${
+                activeTab === "style"
+                  ? "bg-zinc-100 text-zinc-950"
+                  : "text-zinc-400 hover:text-zinc-200 hover:bg-zinc-900"
+              }`}
+            >
+              <Palette className="w-3.5 h-3.5" />
+              Style &amp; Layout
             </button>
           </div>
 
-          {/* Global Zoom Scale */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-zinc-400">Default Zoom Strength</span>
-              <span className="font-mono text-zinc-200">{zoomScale.toFixed(1)}×</span>
-            </div>
-            <input
-              type="range"
-              min={1.2}
-              max={2.5}
-              step={0.1}
-              value={zoomScale}
-              onChange={(e) => handleGlobalScaleChange(Number(e.target.value))}
-              className="w-full accent-indigo-500"
-            />
-          </div>
-
-          {/* Spring Feel */}
-          <div className="space-y-1.5">
-            <label className="block text-xs text-zinc-400">Spring Feel</label>
-            <div className="grid grid-cols-3 gap-1.5">
-              {(["snappy", "balanced", "cinematic"] as const).map((preset) => (
-                <button
-                  key={preset}
-                  onClick={() => setSpringPreset(preset)}
-                  className={`py-1.5 rounded-lg text-[11px] font-medium capitalize border cursor-pointer ${
-                    springPreset === preset
-                      ? "bg-zinc-100 text-zinc-950 border-zinc-100"
-                      : "bg-zinc-950 text-zinc-400 border-zinc-800 hover:border-zinc-700"
-                  }`}
-                >
-                  {preset}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Manual Only Toggle */}
-          <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
-            <input
-              type="checkbox"
-              checked={manualOnly}
-              onChange={(e) => handleManualOnlyToggle(e.target.checked)}
-              className="accent-emerald-500"
-            />
-            Manual zoom markers only (ignore routine clicks)
-          </label>
-
-          {/* Selected Keyframe Editor */}
-          {selectedKeyframe && (
-            <div className="rounded-xl bg-zinc-950 border border-indigo-500/40 p-3 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-indigo-300">Selected Zoom</span>
-                <span className="font-mono text-[11px] text-zinc-400">
-                  {((selectedKeyframe.endMs - selectedKeyframe.startMs) / 1000).toFixed(1)}s
-                </span>
-              </div>
-
-              {/* Per-keyframe magnification */}
-              <div className="space-y-1">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-zinc-400">Segment Zoom</span>
-                  <span className="font-mono text-zinc-200">
-                    {selectedKeyframe.scale.toFixed(2)}×
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={MIN_SEGMENT_SCALE}
-                  max={MAX_SEGMENT_SCALE}
-                  step={0.05}
-                  value={selectedKeyframe.scale}
-                  onChange={(e) =>
-                    setSelectedTarget(
-                      selectedKeyframe.x,
-                      selectedKeyframe.y,
-                      Number(e.target.value)
-                    )
-                  }
-                  className="w-full accent-indigo-500"
-                />
-              </div>
-
-              {/* Drag / Resize Zoom Frame on Video */}
-              <button
-                onClick={() => {
-                  const next = !pickingTarget;
-                  videoRef.current?.pause();
-                  setIsPlaying(false);
-                  pickingRef.current = next;
-                  setPickingTarget(next);
-                  seekToMs((selectedKeyframe.startMs + selectedKeyframe.endMs) / 2);
-                }}
-                className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer ${
-                  pickingTarget
-                    ? "bg-indigo-500 text-white border-indigo-400"
-                    : "bg-zinc-900 text-indigo-200 border-zinc-700 hover:border-indigo-400"
-                }`}
-              >
-                {pickingTarget ? (
-                  <>
-                    <Check className="w-3.5 h-3.5" />
-                    Done Framing
-                  </>
-                ) : (
-                  <>
-                    <Crosshair className="w-3.5 h-3.5" />
-                    Adjust Zoom Frame on Video
-                  </>
-                )}
-              </button>
-
-              {/* Fine X/Y focal controls */}
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <div className="flex justify-between text-[10px] text-zinc-400">
-                    <span>Focus X</span>
-                    <span>{Math.round(selectedKeyframe.x * 100)}%</span>
+          <div className="p-4 space-y-4 overflow-y-auto flex-1">
+            {activeTab === "zoom" ? (
+              <>
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-zinc-400">Default Zoom Strength</span>
+                    <span className="font-mono text-zinc-200">{zoomScale.toFixed(1)}×</span>
                   </div>
                   <input
                     type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={selectedKeyframe.x}
-                    onChange={(e) =>
-                      setSelectedTarget(Number(e.target.value), selectedKeyframe.y)
-                    }
+                    min={1.2}
+                    max={2.5}
+                    step={0.1}
+                    value={zoomScale}
+                    onChange={(e) => handleGlobalScaleChange(Number(e.target.value))}
                     className="w-full accent-indigo-500"
                   />
                 </div>
-                <div>
-                  <div className="flex justify-between text-[10px] text-zinc-400">
-                    <span>Focus Y</span>
-                    <span>{Math.round(selectedKeyframe.y * 100)}%</span>
+
+                <div className="space-y-1.5">
+                  <label className="block text-xs text-zinc-400">Spring Feel</label>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(["snappy", "balanced", "cinematic"] as const).map((preset) => (
+                      <button
+                        key={preset}
+                        onClick={() => setSpringPreset(preset)}
+                        className={`py-1.5 rounded-lg text-[11px] font-medium capitalize border cursor-pointer ${
+                          springPreset === preset
+                            ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                            : "bg-zinc-950 text-zinc-400 border-zinc-800 hover:border-zinc-700"
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
                   </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={1}
-                    step={0.01}
-                    value={selectedKeyframe.y}
-                    onChange={(e) =>
-                      setSelectedTarget(selectedKeyframe.x, Number(e.target.value))
-                    }
-                    className="w-full accent-indigo-500"
-                  />
                 </div>
-              </div>
 
-              <p className="text-[10px] text-zinc-500">
-                Tip: Drag the timeline block edges to resize duration; drag the canvas box or its corners to frame the exact region.
-              </p>
-            </div>
-          )}
+                <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer pt-1">
+                  <input
+                    type="checkbox"
+                    checked={manualOnly}
+                    onChange={(e) => handleManualOnlyToggle(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  Manual zoom markers only (ignore routine clicks)
+                </label>
 
-          {/* Keyframe List */}
-          <div className="pt-3 border-t border-zinc-800 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-zinc-300">Zoom Keyframes</span>
-              <button
-                onClick={addZoomAtPlayhead}
-                className="flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-[11px] text-indigo-200 cursor-pointer"
-              >
-                <Plus className="w-3 h-3" />
-                Add Here
-              </button>
-            </div>
+                {selectedKeyframe && (
+                  <div className="rounded-xl bg-zinc-950 border border-indigo-500/40 p-3 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-indigo-300">Selected Zoom</span>
+                      <span className="font-mono text-[11px] text-zinc-400">
+                        {((selectedKeyframe.endMs - selectedKeyframe.startMs) / 1000).toFixed(1)}s
+                      </span>
+                    </div>
 
-            {keyframes.length === 0 ? (
-              <p className="text-[11px] text-zinc-500">
-                No zoom keyframes yet. Click &ldquo;Add Here&rdquo; or disable manual-only mode.
-              </p>
-            ) : (
-              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                {keyframes.map((kf) => {
-                  const isSelected = kf.id === selectedId;
-                  return (
-                    <div
-                      key={kf.id}
-                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
-                        isSelected
-                          ? "bg-indigo-500/15 border-indigo-400/70"
-                          : "bg-zinc-950 border-zinc-800 hover:border-zinc-700"
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-zinc-400">Segment Zoom</span>
+                        <span className="font-mono text-zinc-200">
+                          {selectedKeyframe.scale.toFixed(2)}×
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={MIN_SEGMENT_SCALE}
+                        max={MAX_SEGMENT_SCALE}
+                        step={0.05}
+                        value={selectedKeyframe.scale}
+                        onChange={(e) =>
+                          setSelectedTarget(
+                            selectedKeyframe.x,
+                            selectedKeyframe.y,
+                            Number(e.target.value)
+                          )
+                        }
+                        className="w-full accent-indigo-500"
+                      />
+                    </div>
+
+                    <button
+                      onClick={() => {
+                        const next: CanvasInteractionMode =
+                          canvasMode === "zoomFrame" ? "none" : "zoomFrame";
+                        videoRef.current?.pause();
+                        setIsPlaying(false);
+                        setInteractionMode(next);
+                        seekToMs((selectedKeyframe.startMs + selectedKeyframe.endMs) / 2);
+                      }}
+                      className={`w-full py-1.5 px-2.5 rounded-lg text-xs font-medium border flex items-center justify-center gap-1.5 cursor-pointer ${
+                        canvasMode === "zoomFrame"
+                          ? "bg-indigo-500 text-white border-indigo-400"
+                          : "bg-zinc-900 text-indigo-200 border-zinc-700 hover:border-indigo-400"
                       }`}
                     >
+                      {canvasMode === "zoomFrame" ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          Done Framing
+                        </>
+                      ) : (
+                        <>
+                          <Crosshair className="w-3.5 h-3.5" />
+                          Adjust Zoom Frame on Video
+                        </>
+                      )}
+                    </button>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="flex justify-between text-[10px] text-zinc-400">
+                          <span>Focus X</span>
+                          <span>{Math.round(selectedKeyframe.x * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={selectedKeyframe.x}
+                          onChange={(e) =>
+                            setSelectedTarget(Number(e.target.value), selectedKeyframe.y)
+                          }
+                          className="w-full accent-indigo-500"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-[10px] text-zinc-400">
+                          <span>Focus Y</span>
+                          <span>{Math.round(selectedKeyframe.y * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={selectedKeyframe.y}
+                          onChange={(e) =>
+                            setSelectedTarget(selectedKeyframe.x, Number(e.target.value))
+                          }
+                          className="w-full accent-indigo-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-3 border-t border-zinc-800 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-300">Zoom Keyframes</span>
+                    <button
+                      onClick={addZoomAtPlayhead}
+                      className="flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-500/40 text-[11px] text-indigo-200 cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      Add Here
+                    </button>
+                  </div>
+
+                  {keyframes.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500">
+                      No zoom keyframes yet. Click &ldquo;Add Here&rdquo; or disable manual-only
+                      mode.
+                    </p>
+                  ) : (
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                      {keyframes.map((kf) => {
+                        const isSelected = kf.id === selectedId;
+                        return (
+                          <div
+                            key={kf.id}
+                            className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs ${
+                              isSelected
+                                ? "bg-indigo-500/15 border-indigo-400/70"
+                                : "bg-zinc-950 border-zinc-800 hover:border-zinc-700"
+                            }`}
+                          >
+                            <button
+                              onClick={() => {
+                                setSelectedId(kf.id);
+                                setInteractionMode("none");
+                                seekToMs((kf.startMs + kf.endMs) / 2);
+                              }}
+                              className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer"
+                            >
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${
+                                  kf.source === "manual" ? "bg-emerald-400" : "bg-indigo-400"
+                                }`}
+                              />
+                              <span className="font-mono text-[11px] text-zinc-200 truncate">
+                                {formatTimecode(kf.startMs)} – {formatTimecode(kf.endMs)}
+                              </span>
+                            </button>
+                            <button
+                              onClick={() => removeKeyframe(kf.id)}
+                              title="Delete zoom keyframe"
+                              className="text-zinc-500 hover:text-red-400 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Canvas Aspect Ratio */}
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Canvas Aspect Ratio
+                  </label>
+                  <div className="grid grid-cols-4 gap-1.5">
+                    {ASPECT_OPTIONS.map((opt) => (
                       <button
-                        onClick={() => {
-                          setSelectedId(kf.id);
-                          pickingRef.current = false;
-                          setPickingTarget(false);
-                          seekToMs((kf.startMs + kf.endMs) / 2);
-                        }}
-                        className="flex items-center gap-2 text-left min-w-0 flex-1 cursor-pointer"
+                        key={opt.id}
+                        onClick={() =>
+                          setStyle((prev) => ({ ...prev, aspectRatio: opt.id }))
+                        }
+                        className={`py-1.5 rounded-lg text-[11px] font-medium border cursor-pointer ${
+                          style.aspectRatio === opt.id
+                            ? "bg-zinc-100 text-zinc-950 border-zinc-100"
+                            : "bg-zinc-950 text-zinc-400 border-zinc-800 hover:border-zinc-700"
+                        }`}
                       >
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            kf.source === "manual" ? "bg-emerald-400" : "bg-indigo-400"
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Backdrop Presets */}
+                <div className="space-y-2 pt-2 border-t border-zinc-800">
+                  <label className="block text-xs font-medium text-zinc-300">
+                    Canvas Backdrop
+                  </label>
+                  <div className="grid grid-cols-4 gap-2">
+                    {BACKGROUND_PRESETS.map((preset) => {
+                      const active = style.backgroundId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          onClick={() =>
+                            setStyle((prev) => ({ ...prev, backgroundId: preset.id }))
+                          }
+                          title={preset.label}
+                          className={`group flex flex-col items-center gap-1 p-1 rounded-lg border cursor-pointer ${
+                            active
+                              ? "border-indigo-400 bg-indigo-500/15"
+                              : "border-zinc-800 bg-zinc-950 hover:border-zinc-700"
+                          }`}
+                        >
+                          <div
+                            style={{ background: presetPreviewCss(preset) }}
+                            className="w-full h-7 rounded-md border border-white/10"
+                          />
+                          <span className="text-[10px] text-zinc-400 group-hover:text-zinc-200">
+                            {preset.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Video Window Size, Corners, Shadow */}
+                <div className="space-y-3 pt-2 border-t border-zinc-800">
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-xs">
+                      <span className="text-zinc-400">Frame Padding</span>
+                      <span className="font-mono text-zinc-200">{style.paddingPct}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={35}
+                      step={1}
+                      value={style.paddingPct}
+                      onChange={(e) =>
+                        setStyle((prev) => ({ ...prev, paddingPct: Number(e.target.value) }))
+                      }
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-xs">
+                      <span className="text-zinc-400">Corner Radius</span>
+                      <span className="font-mono text-zinc-200">{style.borderRadiusPx}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={32}
+                      step={2}
+                      value={style.borderRadiusPx}
+                      onChange={(e) =>
+                        setStyle((prev) => ({
+                          ...prev,
+                          borderRadiusPx: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-xs">
+                      <span className="text-zinc-400">Drop Shadow</span>
+                      <span className="font-mono text-zinc-200">
+                        {Math.round(style.shadowIntensity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={style.shadowIntensity}
+                      onChange={(e) =>
+                        setStyle((prev) => ({
+                          ...prev,
+                          shadowIntensity: Number(e.target.value),
+                        }))
+                      }
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                {/* Video Window Placement (Overlay Layouts) */}
+                <div className="space-y-2.5 pt-3 border-t border-zinc-800">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-300">
+                      Video Window Position
+                    </span>
+                    <button
+                      onClick={() =>
+                        setInteractionMode(canvasMode === "moveFrame" ? "none" : "moveFrame")
+                      }
+                      className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border cursor-pointer ${
+                        canvasMode === "moveFrame"
+                          ? "bg-emerald-600 text-white border-emerald-400"
+                          : "bg-zinc-900 text-emerald-300 border-zinc-700 hover:border-emerald-400"
+                      }`}
+                    >
+                      <Move className="w-3 h-3" />
+                      {canvasMode === "moveFrame" ? "Done Moving" : "Drag on Canvas"}
+                    </button>
+                  </div>
+
+                  {/* 3x3 Quick Snap Grid + Fine X/Y Sliders */}
+                  <div className="flex items-center gap-3">
+                    <div className="grid grid-cols-3 gap-1 p-1.5 rounded-lg bg-zinc-950 border border-zinc-800 shrink-0">
+                      {ALIGN_GRID.map((cell) => {
+                        const isMatch =
+                          Math.abs(style.frameAlignX - cell.x) < 0.04 &&
+                          Math.abs(style.frameAlignY - cell.y) < 0.04;
+                        return (
+                          <button
+                            key={cell.label}
+                            title={cell.label}
+                            onClick={() =>
+                              setStyle((prev) => ({
+                                ...prev,
+                                frameAlignX: cell.x,
+                                frameAlignY: cell.y,
+                              }))
+                            }
+                            className={`w-5 h-5 rounded flex items-center justify-center cursor-pointer ${
+                              isMatch
+                                ? "bg-emerald-500 text-zinc-950"
+                                : "bg-zinc-900 hover:bg-zinc-800"
+                            }`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                isMatch ? "bg-zinc-950" : "bg-zinc-500"
+                              }`}
+                            />
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex-1 space-y-2">
+                      <div>
+                        <div className="flex justify-between text-[10px] text-zinc-400">
+                          <span>Horizontal</span>
+                          <span>{Math.round(style.frameAlignX * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={style.frameAlignX}
+                          onChange={(e) =>
+                            setStyle((prev) => ({
+                              ...prev,
+                              frameAlignX: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-emerald-500"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-[10px] text-zinc-400">
+                          <span>Vertical</span>
+                          <span>{Math.round(style.frameAlignY * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={style.frameAlignY}
+                          onChange={(e) =>
+                            setStyle((prev) => ({
+                              ...prev,
+                              frameAlignY: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full accent-emerald-500"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {style.paddingPct === 0 && style.aspectRatio === "auto" && (
+                    <p className="text-[10px] text-zinc-500">
+                      Increase Frame Padding or select 16:9 Canvas to create side space for overlays.
+                    </p>
+                  )}
+                </div>
+
+                {/* Custom Smoothed Cursor */}
+                <div className="space-y-2.5 pt-3 border-t border-zinc-800">
+                  <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!telemetry}
+                      checked={style.showCustomCursor}
+                      onChange={(e) =>
+                        setStyle((prev) => ({ ...prev, showCustomCursor: e.target.checked }))
+                      }
+                      className="accent-indigo-500"
+                    />
+                    <MousePointer2 className="w-3.5 h-3.5 text-indigo-400" />
+                    Smoothed Studio Cursor
+                  </label>
+
+                  {style.showCustomCursor && (
+                    <div className="space-y-1 pl-1">
+                      <div className="flex justify-between text-[11px]">
+                        <span className="text-zinc-400">Cursor Size</span>
+                        <span className="font-mono text-zinc-200">
+                          {style.cursorScale.toFixed(1)}×
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.8}
+                        max={2.0}
+                        step={0.1}
+                        value={style.cursorScale}
+                        onChange={(e) =>
+                          setStyle((prev) => ({
+                            ...prev,
+                            cursorScale: Number(e.target.value),
+                          }))
+                        }
+                        className="w-full accent-indigo-500"
+                      />
+                    </div>
+                  )}
+
+                  {telemetry && !telemetry.cursorHidden && style.showCustomCursor && (
+                    <p className="text-[10px] text-amber-400/90">
+                      Tip: This clip recorded the OS cursor. Enable &ldquo;Hide OS cursor&rdquo;
+                      in Recorder for a single crisp Studio cursor.
+                    </p>
+                  )}
+                </div>
+
+                {/* Click Ripples */}
+                <div className="space-y-2.5 pt-3 border-t border-zinc-800">
+                  <label className="flex items-center gap-2 text-xs text-zinc-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      disabled={!telemetry}
+                      checked={style.showClickRipples}
+                      onChange={(e) =>
+                        setStyle((prev) => ({ ...prev, showClickRipples: e.target.checked }))
+                      }
+                      className="accent-indigo-500"
+                    />
+                    Click-Ripple Rings
+                  </label>
+
+                  {style.showClickRipples && (
+                    <div className="flex items-center gap-2 pl-1">
+                      {RIPPLE_SWATCHES.map((hex) => (
+                        <button
+                          key={hex}
+                          onClick={() => setStyle((prev) => ({ ...prev, rippleColor: hex }))}
+                          style={{ backgroundColor: hex }}
+                          className={`w-5 h-5 rounded-full cursor-pointer border-2 ${
+                            style.rippleColor === hex
+                              ? "border-white scale-110"
+                              : "border-zinc-800"
                           }`}
                         />
-                        <span className="font-mono text-[11px] text-zinc-200 truncate">
-                          {formatTimecode(kf.startMs)} – {formatTimecode(kf.endMs)}
-                        </span>
-                      </button>
-                      <button
-                        onClick={() => removeKeyframe(kf.id)}
-                        title="Delete zoom keyframe"
-                        className="text-zinc-500 hover:text-red-400 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      ))}
                     </div>
-                  );
-                })}
-              </div>
+                  )}
+                </div>
+              </>
             )}
           </div>
         </aside>
@@ -1029,7 +1640,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
           onClick={handleTimelineClick}
           className="relative h-12 rounded-lg bg-zinc-950 border border-zinc-800 cursor-pointer overflow-hidden"
         >
-          {/* Zoom Keyframe Blocks */}
           {keyframes.map((kf) => {
             const leftPct = (kf.startMs / effectiveDurationMs) * 100;
             const widthPct = Math.max(1.5, ((kf.endMs - kf.startMs) / effectiveDurationMs) * 100);
@@ -1041,8 +1651,7 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                 onClick={(e) => {
                   e.stopPropagation();
                   setSelectedId(kf.id);
-                  pickingRef.current = false;
-                  setPickingTarget(false);
+                  if (canvasMode === "zoomFrame") setInteractionMode("none");
                 }}
                 onPointerDown={(e) => {
                   e.stopPropagation();
@@ -1065,7 +1674,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                     : "bg-indigo-500/25 border-indigo-400/60"
                 }`}
               >
-                {/* Left Resize Handle */}
                 <div
                   onPointerDown={(e) => {
                     e.stopPropagation();
@@ -1081,7 +1689,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
                   className="w-2 h-full cursor-ew-resize hover:bg-white/40 rounded-l-md"
                 />
 
-                {/* Right Resize Handle */}
                 <div
                   onPointerDown={(e) => {
                     e.stopPropagation();
@@ -1100,7 +1707,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
             );
           })}
 
-          {/* Individual Click / Marker Dots */}
           {clickEvents.map((ev, i) => {
             const leftPct = (ev.t / effectiveDurationMs) * 100;
             return (
@@ -1115,7 +1721,6 @@ export function CanvasStudio({ videoPath, eventsPath, onBack }: CanvasStudioProp
             );
           })}
 
-          {/* Playhead */}
           <div
             style={{ left: `${playheadPct}%` }}
             className="absolute top-0 bottom-0 w-0.5 bg-white shadow-[0_0_8px_rgba(255,255,255,0.8)] pointer-events-none"
