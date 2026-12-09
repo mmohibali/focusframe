@@ -112,7 +112,7 @@ pub fn start(
 
     let resolved = resolve_capture_region(&config.target)?;
 
-    let recordings_dir = PathBuf::from("recordings");
+    let recordings_dir = crate::capture::library::recordings_dir();
     std::fs::create_dir_all(&recordings_dir)
         .map_err(|e| format!("Failed to create recordings directory: {e}"))?;
 
