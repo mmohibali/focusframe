@@ -1,4 +1,6 @@
 use crate::audio::{AudioCaptureConfig, AudioCaptureSession};
+use crate::capture::targets::{resolve_capture_region, CaptureTargetConfig};
+use crate::input::tracker::InputTracker;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -17,6 +19,8 @@ pub struct RecordingConfig {
     pub mode: String,           // "creator" | "gameplay"
     pub encoder: String,        // e.g. "h264_qsv"
     pub capture_method: String, // "ddagrab" | "gdigrab"
+    pub hide_cursor: bool,
+    pub target: CaptureTargetConfig,
     pub audio: AudioCaptureConfig,
 }
 
@@ -24,6 +28,8 @@ pub struct RecordingConfig {
 #[serde(rename_all = "camelCase")]
 pub struct RecordingResult {
     pub output_path: String,
+    pub events_path: Option<String>,
+    pub event_count: usize,
     pub duration_secs: f64,
     pub audio_tracks: usize,
 }
@@ -32,6 +38,7 @@ pub struct ActiveRecording {
     child: CommandChild,
     video_path: String,
     final_path: String,
+    events_path: PathBuf,
     audio_session: Option<AudioCaptureSession>,
     started_at: Instant,
     terminated_rx: oneshot::Receiver<()>,
@@ -95,12 +102,15 @@ fn build_encoder_args(encoder: &str, quality: &str) -> Vec<String> {
 pub fn start(
     app: &AppHandle,
     state: &RecorderState,
+    tracker: &InputTracker,
     config: RecordingConfig,
 ) -> Result<String, String> {
     let mut guard = state.active.lock().map_err(|_| "Recorder lock poisoned")?;
     if guard.is_some() {
         return Err("A recording is already in progress.".into());
     }
+
+    let resolved = resolve_capture_region(&config.target)?;
 
     let recordings_dir = PathBuf::from("recordings");
     std::fs::create_dir_all(&recordings_dir)
@@ -112,6 +122,7 @@ pub fn start(
         .join(format!("{prefix}.mp4"))
         .to_string_lossy()
         .to_string();
+    let events_path = recordings_dir.join(format!("{prefix}.events.json"));
 
     let wants_audio = config.audio.desktop_mode == "system"
         || (config.audio.desktop_mode == "apps" && !config.audio.app_pids.is_empty())
@@ -127,15 +138,26 @@ pub fn start(
     };
 
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
-
     let target_pix_fmt = if config.encoder == "libx264" { "yuv420p" } else { "nv12" };
+    let draw_mouse = if config.hide_cursor { "0" } else { "1" };
 
     if config.capture_method == "ddagrab" {
+        let mut dda = format!(
+            "ddagrab=output_idx={}:framerate={}:draw_mouse={}",
+            resolved.monitor_index, config.fps, draw_mouse
+        );
+        if !resolved.is_full_monitor {
+            dda.push_str(&format!(
+                ":offset_x={}:offset_y={}:video_size={}x{}",
+                resolved.rel_x, resolved.rel_y, resolved.region.width, resolved.region.height
+            ));
+        }
+
         args.extend([
             "-f".into(),
             "lavfi".into(),
             "-i".into(),
-            format!("ddagrab=framerate={}:draw_mouse=1", config.fps),
+            dda,
             "-vf".into(),
             format!("hwdownload,format=bgra,format={target_pix_fmt}"),
         ]);
@@ -148,7 +170,13 @@ pub fn start(
             "-framerate".into(),
             config.fps.to_string(),
             "-draw_mouse".into(),
-            "1".into(),
+            draw_mouse.into(),
+            "-offset_x".into(),
+            resolved.region.x.to_string(),
+            "-offset_y".into(),
+            resolved.region.y.to_string(),
+            "-video_size".into(),
+            format!("{}x{}", resolved.region.width, resolved.region.height),
             "-i".into(),
             "desktop".into(),
             "-pix_fmt".into(),
@@ -177,6 +205,16 @@ pub fn start(
     let (mut rx, child) = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn ffmpeg: {e}"))?;
+
+    let started_at = Instant::now();
+
+    tracker.start_session(
+        config.mode.clone(),
+        config.fps,
+        resolved.region,
+        config.hide_cursor,
+        started_at,
+    );
 
     let audio_session = if wants_audio {
         Some(AudioCaptureSession::start(&config.audio, &recordings_dir, &prefix)?)
@@ -209,15 +247,20 @@ pub fn start(
         child,
         video_path,
         final_path: final_path.clone(),
+        events_path,
         audio_session,
-        started_at: Instant::now(),
+        started_at,
         terminated_rx,
     });
 
     Ok(final_path)
 }
 
-pub async fn stop(app: &AppHandle, state: &RecorderState) -> Result<RecordingResult, String> {
+pub async fn stop(
+    app: &AppHandle,
+    state: &RecorderState,
+    tracker: &InputTracker,
+) -> Result<RecordingResult, String> {
     let mut active = {
         let mut guard = state.active.lock().map_err(|_| "Recorder lock poisoned")?;
         guard
@@ -227,12 +270,10 @@ pub async fn stop(app: &AppHandle, state: &RecorderState) -> Result<RecordingRes
 
     let duration_secs = active.started_at.elapsed().as_secs_f64();
 
-    // Stop video and audio simultaneously
+    // Stop video, input tracking, and audio together
     let _ = active.child.write(b"q\n");
-    let audio_files = active
-        .audio_session
-        .map(|s| s.stop())
-        .unwrap_or_default();
+    let event_count = tracker.stop_and_save(&active.events_path)?;
+    let audio_files = active.audio_session.map(|s| s.stop()).unwrap_or_default();
 
     let _ = tokio::time::timeout(Duration::from_secs(5), active.terminated_rx).await;
 
@@ -245,12 +286,13 @@ pub async fn stop(app: &AppHandle, state: &RecorderState) -> Result<RecordingRes
             let _ = std::fs::remove_file(wav);
         }
     } else if active.video_path != active.final_path {
-        // Audio was enabled but captured 0 frames (e.g., muted/exited app) — preserve the video
         let _ = std::fs::rename(&active.video_path, &active.final_path);
     }
 
     Ok(RecordingResult {
         output_path: active.final_path,
+        events_path: Some(active.events_path.to_string_lossy().to_string()),
+        event_count,
         duration_secs,
         audio_tracks,
     })
