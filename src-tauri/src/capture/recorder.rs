@@ -1,3 +1,4 @@
+use crate::audio::{AudioCaptureConfig, AudioCaptureSession};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ pub struct RecordingConfig {
     pub mode: String,           // "creator" | "gameplay"
     pub encoder: String,        // e.g. "h264_qsv"
     pub capture_method: String, // "ddagrab" | "gdigrab"
+    pub audio: AudioCaptureConfig,
 }
 
 #[derive(Debug, Serialize)]
@@ -23,11 +25,14 @@ pub struct RecordingConfig {
 pub struct RecordingResult {
     pub output_path: String,
     pub duration_secs: f64,
+    pub audio_tracks: usize,
 }
 
 pub struct ActiveRecording {
     child: CommandChild,
-    output_path: String,
+    video_path: String,
+    final_path: String,
+    audio_session: Option<AudioCaptureSession>,
     started_at: Instant,
     terminated_rx: oneshot::Receiver<()>,
 }
@@ -56,6 +61,8 @@ fn build_encoder_args(encoder: &str, quality: &str) -> Vec<String> {
             "-preset".into(), "veryfast".into(),
             "-global_quality".into(), cq.into(),
             "-bf".into(), "0".into(),
+            "-look_ahead".into(), "0".into(),
+            "-async_depth".into(), "4".into(),
         ],
         "h264_amf" => vec![
             "-c:v".into(), "h264_amf".into(),
@@ -100,13 +107,28 @@ pub fn start(
         .map_err(|e| format!("Failed to create recordings directory: {e}"))?;
 
     let timestamp = Local::now().format("%Y%m%d_%H%M%S");
-    let filename = format!("focusframe_{}_{}.mp4", config.mode, timestamp);
-    let output_path = recordings_dir
-        .join(filename)
+    let prefix = format!("focusframe_{}_{}", config.mode, timestamp);
+    let final_path = recordings_dir
+        .join(format!("{prefix}.mp4"))
         .to_string_lossy()
         .to_string();
 
+    let wants_audio = config.audio.desktop_mode == "system"
+        || (config.audio.desktop_mode == "apps" && !config.audio.app_pids.is_empty())
+        || config.audio.mic_device_id.as_deref().is_some_and(|s| !s.is_empty());
+
+    let video_path = if wants_audio {
+        recordings_dir
+            .join(format!("{prefix}_video.mp4"))
+            .to_string_lossy()
+            .to_string()
+    } else {
+        final_path.clone()
+    };
+
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-loglevel".into(), "warning".into()];
+
+    let target_pix_fmt = if config.encoder == "libx264" { "yuv420p" } else { "nv12" };
 
     if config.capture_method == "ddagrab" {
         args.extend([
@@ -115,10 +137,12 @@ pub fn start(
             "-i".into(),
             format!("ddagrab=framerate={}:draw_mouse=1", config.fps),
             "-vf".into(),
-            "hwdownload,format=bgra,format=yuv420p".into(),
+            format!("hwdownload,format=bgra,format={target_pix_fmt}"),
         ]);
     } else {
         args.extend([
+            "-thread_queue_size".into(),
+            "1024".into(),
             "-f".into(),
             "gdigrab".into(),
             "-framerate".into(),
@@ -128,7 +152,7 @@ pub fn start(
             "-i".into(),
             "desktop".into(),
             "-pix_fmt".into(),
-            "yuv420p".into(),
+            target_pix_fmt.into(),
         ]);
     }
 
@@ -141,7 +165,7 @@ pub fn start(
         "-movflags".into(),
         "+faststart".into(),
         "-y".into(),
-        output_path.clone(),
+        video_path.clone(),
     ]);
 
     let cmd = app
@@ -154,9 +178,14 @@ pub fn start(
         .spawn()
         .map_err(|e| format!("Failed to spawn ffmpeg: {e}"))?;
 
+    let audio_session = if wants_audio {
+        Some(AudioCaptureSession::start(&config.audio, &recordings_dir, &prefix)?)
+    } else {
+        None
+    };
+
     let (tx, terminated_rx) = oneshot::channel::<()>();
 
-    // Drain FFmpeg stdout/stderr asynchronously so OS pipes never fill and stall capture.
     tauri::async_runtime::spawn(async move {
         let mut tx = Some(tx);
         while let Some(event) = rx.recv().await {
@@ -178,15 +207,17 @@ pub fn start(
 
     *guard = Some(ActiveRecording {
         child,
-        output_path: output_path.clone(),
+        video_path,
+        final_path: final_path.clone(),
+        audio_session,
         started_at: Instant::now(),
         terminated_rx,
     });
 
-    Ok(output_path)
+    Ok(final_path)
 }
 
-pub async fn stop(state: &RecorderState) -> Result<RecordingResult, String> {
+pub async fn stop(app: &AppHandle, state: &RecorderState) -> Result<RecordingResult, String> {
     let mut active = {
         let mut guard = state.active.lock().map_err(|_| "Recorder lock poisoned")?;
         guard
@@ -194,13 +225,98 @@ pub async fn stop(state: &RecorderState) -> Result<RecordingResult, String> {
             .ok_or_else(|| "No active recording to stop.".to_string())?
     };
 
-    // Send graceful quit so FFmpeg flushes buffers and writes the MP4 moov atom.
+    let duration_secs = active.started_at.elapsed().as_secs_f64();
+
+    // Stop video and audio simultaneously
     let _ = active.child.write(b"q\n");
+    let audio_files = active
+        .audio_session
+        .map(|s| s.stop())
+        .unwrap_or_default();
 
     let _ = tokio::time::timeout(Duration::from_secs(5), active.terminated_rx).await;
 
+    let audio_tracks = audio_files.len();
+
+    if audio_tracks > 0 {
+        mux_av(app, &active.video_path, &audio_files, &active.final_path).await?;
+        let _ = std::fs::remove_file(&active.video_path);
+        for wav in &audio_files {
+            let _ = std::fs::remove_file(wav);
+        }
+    } else if active.video_path != active.final_path {
+        // Audio was enabled but captured 0 frames (e.g., muted/exited app) — preserve the video
+        let _ = std::fs::rename(&active.video_path, &active.final_path);
+    }
+
     Ok(RecordingResult {
-        output_path: active.output_path,
-        duration_secs: active.started_at.elapsed().as_secs_f64(),
+        output_path: active.final_path,
+        duration_secs,
+        audio_tracks,
     })
+}
+
+async fn mux_av(
+    app: &AppHandle,
+    video_path: &str,
+    audio_files: &[PathBuf],
+    final_path: &str,
+) -> Result<(), String> {
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        video_path.to_string(),
+    ];
+
+    for wav in audio_files {
+        args.extend(["-i".into(), wav.to_string_lossy().to_string()]);
+    }
+
+    if audio_files.len() == 1 {
+        args.extend([
+            "-map".into(), "0:v:0".into(),
+            "-map".into(), "1:a:0".into(),
+            "-c:v".into(), "copy".into(),
+            "-c:a".into(), "aac".into(),
+            "-b:a".into(), "192k".into(),
+            "-shortest".into(),
+        ]);
+    } else {
+        let inputs: String = (1..=audio_files.len())
+            .map(|i| format!("[{i}:a]"))
+            .collect();
+        let filter = format!(
+            "{inputs}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0[aout]",
+            audio_files.len()
+        );
+        args.extend([
+            "-filter_complex".into(), filter,
+            "-map".into(), "0:v:0".into(),
+            "-map".into(), "[aout]".into(),
+            "-c:v".into(), "copy".into(),
+            "-c:a".into(), "aac".into(),
+            "-b:a".into(), "192k".into(),
+            "-shortest".into(),
+        ]);
+    }
+
+    args.extend(["-movflags".into(), "+faststart".into(), "-y".into(), final_path.to_string()]);
+
+    let output = app
+        .shell()
+        .sidecar("ffmpeg")
+        .map_err(|e| format!("Failed to locate ffmpeg sidecar for muxing: {e}"))?
+        .args(args)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run audio muxer: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Audio muxing failed: {err}"));
+    }
+
+    Ok(())
 }
