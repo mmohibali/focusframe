@@ -52,8 +52,6 @@ export function bakeCameraTrack(
   const samples: CameraState[] = [];
 
   for (let i = 0; i < totalSamples; i++) {
-    const tMs = i * sampleIntervalMs;
-
     if (i > 0) {
       for (let s = 0; s < subSteps; s++) {
         const subTime = (i - 1) * sampleIntervalMs + (s + 1) * subDtMs;

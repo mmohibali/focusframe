@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { register, unregisterAll } from "@tauri-apps/plugin-global-shortcut";
+import { listen } from "@tauri-apps/api/event";
 import {
   Cpu,
   Film,
@@ -27,6 +28,7 @@ import type {
   RecordingResult,
 } from "./types/recording";
 import { CanvasStudio } from "./components/CanvasStudio";
+import { FocusFrameLogo } from "./components/FocusFrameLogo";
 import "./App.css";
 
 const STORAGE_KEYS = {
@@ -55,7 +57,6 @@ function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
     key = "Space";
   }
 
-  // Require at least one modifier OR a function key (F1-F12)
   const isFnKey = /^F([1-9]|1[0-2])$/.test(key);
   if (parts.length === 0 && !isFnKey) return null;
 
@@ -168,7 +169,6 @@ function App() {
     return () => window.clearInterval(id);
   }, [isRecording]);
 
-  // Capture new keybind when user clicks a keybind button
   useEffect(() => {
     if (!bindingField) return;
 
@@ -272,12 +272,11 @@ function App() {
     }
   }
 
-  // Keep fresh callbacks in a ref so global shortcuts never read stale React state
   const handlersRef = useRef({ handleStart, handleStop, handleManualZoom, isRecording });
   handlersRef.current = { handleStart, handleStop, handleManualZoom, isRecording };
 
   useEffect(() => {
-    if (bindingField) return; // Pause registration while user is typing a new shortcut
+    if (bindingField) return;
 
     let cancelled = false;
     (async () => {
@@ -313,6 +312,21 @@ function App() {
     };
   }, [recordHotkey, zoomHotkey, bindingField]);
 
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    listen<string>("recording-interrupted", (event) => {
+      setError(event.payload);
+      if (handlersRef.current.isRecording) {
+        handlersRef.current.handleStop();
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const formatTime = (secs: number) => {
     const m = String(Math.floor(secs / 60)).padStart(2, "0");
     const s = String(secs % 60).padStart(2, "0");
@@ -341,9 +355,14 @@ function App() {
     <main className="min-h-screen bg-zinc-950 text-zinc-100 p-6 flex flex-col justify-between select-none">
       <div className="space-y-4">
         <header className="flex items-center justify-between border-b border-zinc-800 pb-4">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight">FocusFrame</h1>
-            <p className="text-xs text-zinc-400">Lightweight GPU Screen Recorder</p>
+          <div className="flex items-center gap-3">
+            <FocusFrameLogo className="w-10 h-10" />
+            <div>
+              <h1 className="text-xl font-bold tracking-tight bg-gradient-to-r from-indigo-300 via-indigo-200 to-cyan-300 bg-clip-text text-transparent">
+                FocusFrame
+              </h1>
+              <p className="text-xs text-zinc-400">Lightweight GPU Screen Recorder</p>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 rounded-full bg-zinc-900 border border-zinc-800 px-3 py-1.5 text-xs">
@@ -800,46 +819,60 @@ function App() {
           </div>
         )}
 
-        {recentRecordings.length > 0 && !isRecording && (
+        {!isRecording && (
           <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 space-y-2">
-            <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
-              <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
-              Recent Recordings (Click to Preview in Studio)
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+                <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
+                Recent Recordings (Videos\FocusFrame)
+              </span>
+              <button
+                onClick={() => invoke("open_recordings_folder").catch(() => {})}
+                className="text-[11px] text-indigo-400 hover:text-indigo-300 cursor-pointer"
+              >
+                Open Folder
+              </button>
             </div>
-            <div className="max-h-32 overflow-y-auto space-y-1.5">
-              {recentRecordings.slice(0, 8).map((rec) => (
-                <button
-                  key={rec.videoPath}
-                  onClick={() => {
-                    if (rec.format === "gif") {
-                      invoke("reveal_in_explorer", { path: rec.videoPath }).catch(() => {});
-                    } else {
-                      setStudioSession({
-                        videoPath: rec.videoPath,
-                        eventsPath: rec.eventsPath,
-                      });
-                    }
-                  }}
-                  className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-xs text-left cursor-pointer"
-                >
-                  <span className="truncate text-zinc-200">{rec.name}</span>
-                  <span className="flex items-center gap-2 shrink-0 text-[11px]">
-                    {rec.isExported ? (
-                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                        {rec.format === "gif" ? "GIF" : "Exported"}
+            {recentRecordings.length === 0 ? (
+              <p className="text-xs text-zinc-500">
+                No recordings in Videos\FocusFrame yet. Hit Start Recording to create your first clip.
+              </p>
+            ) : (
+              <div className="max-h-32 overflow-y-auto space-y-1.5">
+                {recentRecordings.slice(0, 8).map((rec) => (
+                  <button
+                    key={rec.videoPath}
+                    onClick={() => {
+                      if (rec.format === "gif") {
+                        invoke("reveal_in_explorer", { path: rec.videoPath }).catch(() => {});
+                      } else {
+                        setStudioSession({
+                          videoPath: rec.videoPath,
+                          eventsPath: rec.eventsPath,
+                        });
+                      }
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 text-xs text-left cursor-pointer"
+                  >
+                    <span className="truncate text-zinc-200">{rec.name}</span>
+                    <span className="flex items-center gap-2 shrink-0 text-[11px]">
+                      {rec.isExported ? (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
+                          {rec.format === "gif" ? "GIF" : "Exported"}
+                        </span>
+                      ) : rec.eventsPath ? (
+                        <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
+                          Telemetry
+                        </span>
+                      ) : null}
+                      <span className="text-zinc-500">
+                        {(rec.sizeBytes / (1024 * 1024)).toFixed(1)} MB
                       </span>
-                    ) : rec.eventsPath ? (
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
-                        Telemetry
-                      </span>
-                    ) : null}
-                    <span className="text-zinc-500">
-                      {(rec.sizeBytes / (1024 * 1024)).toFixed(1)} MB
                     </span>
-                  </span>
-                </button>
-              ))}
-            </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </section>
         )}
       </div>
