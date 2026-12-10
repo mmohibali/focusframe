@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
+use tauri::AppHandle;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -115,7 +116,7 @@ fn build_mp4_encoder_args(encoder: &str) -> Vec<String> {
     }
 }
 
-pub fn start(state: &ExportState, config: ExportConfig) -> Result<String, String> {
+pub fn start(app: &AppHandle, state: &ExportState, config: ExportConfig) -> Result<String, String> {
     let mut guard = state.active.lock().map_err(|_| "Export lock poisoned")?;
     if guard.is_some() {
         return Err("An export is already in progress.".into());
@@ -125,7 +126,7 @@ pub fn start(state: &ExportState, config: ExportConfig) -> Result<String, String
     let parent_dir = source_path
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(crate::capture::library::recordings_dir);
+        .unwrap_or_else(|| crate::capture::library::recordings_dir(app));
     let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -345,5 +346,23 @@ pub fn reveal_in_explorer(path: String) -> Result<(), String> {
     {
         let _ = path;
         Err("Reveal in file manager is only implemented on Windows currently.".into())
+    }
+}
+
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path)
+        .map_err(|e| format!("Failed to create recordings folder: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map_err(|e| format!("Failed to open File Explorer: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Open folder is only implemented on Windows currently.".into())
     }
 }

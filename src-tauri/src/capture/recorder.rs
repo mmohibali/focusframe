@@ -3,10 +3,11 @@ use crate::capture::targets::{resolve_capture_region, CaptureTargetConfig};
 use crate::input::tracker::InputTracker;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 use tokio::sync::oneshot;
@@ -15,10 +16,10 @@ use tokio::sync::oneshot;
 #[serde(rename_all = "camelCase")]
 pub struct RecordingConfig {
     pub fps: u32,
-    pub quality: String,        // "low" | "balanced" | "high"
-    pub mode: String,           // "creator" | "gameplay"
-    pub encoder: String,        // e.g. "h264_qsv"
-    pub capture_method: String, // "ddagrab" | "gdigrab"
+    pub quality: String,
+    pub mode: String,
+    pub encoder: String,
+    pub capture_method: String,
     pub hide_cursor: bool,
     pub target: CaptureTargetConfig,
     pub audio: AudioCaptureConfig,
@@ -42,6 +43,7 @@ pub struct ActiveRecording {
     audio_session: Option<AudioCaptureSession>,
     started_at: Instant,
     terminated_rx: oneshot::Receiver<()>,
+    stopping: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -112,7 +114,7 @@ pub fn start(
 
     let resolved = resolve_capture_region(&config.target)?;
 
-    let recordings_dir = crate::capture::library::recordings_dir();
+    let recordings_dir = crate::capture::library::recordings_dir(app);
     std::fs::create_dir_all(&recordings_dir)
         .map_err(|e| format!("Failed to create recordings directory: {e}"))?;
 
@@ -143,7 +145,7 @@ pub fn start(
 
     if config.capture_method == "ddagrab" {
         let mut dda = format!(
-            "ddagrab=output_idx={}:framerate={}:draw_mouse={}",
+            "ddagrab=output_idx={}:framerate={}:draw_mouse={}:dup_frames=1",
             resolved.monitor_index, config.fps, draw_mouse
         );
         if !resolved.is_full_monitor {
@@ -159,7 +161,7 @@ pub fn start(
             "-i".into(),
             dda,
             "-vf".into(),
-            format!("hwdownload,format=bgra,format={target_pix_fmt}"),
+            format!("hwdownload,format=bgra,setpts=PTS-STARTPTS,format={target_pix_fmt}"),
         ]);
     } else {
         args.extend([
@@ -179,8 +181,8 @@ pub fn start(
             format!("{}x{}", resolved.region.width, resolved.region.height),
             "-i".into(),
             "desktop".into(),
-            "-pix_fmt".into(),
-            target_pix_fmt.into(),
+            "-vf".into(),
+            format!("setpts=PTS-STARTPTS,format={target_pix_fmt}"),
         ]);
     }
 
@@ -223,18 +225,37 @@ pub fn start(
     };
 
     let (tx, terminated_rx) = oneshot::channel::<()>();
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stopping_clone = Arc::clone(&stopping);
+    let app_clone = app.clone();
 
     tauri::async_runtime::spawn(async move {
         let mut tx = Some(tx);
+        let mut saw_dxgi_lost = false;
+
         while let Some(event) = rx.recv().await {
             match event {
                 CommandEvent::Stderr(line) => {
                     let msg = String::from_utf8_lossy(&line);
-                    eprintln!("[ffmpeg] {}", msg.trim());
+                    let trimmed = msg.trim();
+                    if trimmed.contains("887a0026") || trimmed.contains("AcquireNextFrame failed") {
+                        saw_dxgi_lost = true;
+                    }
+                    if !trimmed.is_empty() {
+                        eprintln!("[ffmpeg] {trimmed}");
+                    }
                 }
                 CommandEvent::Terminated(_) => {
                     if let Some(sender) = tx.take() {
                         let _ = sender.send(());
+                    }
+                    if !stopping_clone.load(Ordering::Relaxed) {
+                        let reason = if saw_dxgi_lost {
+                            "DXGI capture lost display access (UAC prompt, lock screen, monitor change, or exclusive fullscreen game). Saved clip up to interruption — use Borderless Fullscreen or Windows GDI Capture if this repeats."
+                        } else {
+                            "FFmpeg capture stopped unexpectedly. Saved clip up to interruption."
+                        };
+                        let _ = app_clone.emit("recording-interrupted", reason);
                     }
                     break;
                 }
@@ -251,6 +272,7 @@ pub fn start(
         audio_session,
         started_at,
         terminated_rx,
+        stopping,
     });
 
     Ok(final_path)
@@ -268,14 +290,26 @@ pub async fn stop(
             .ok_or_else(|| "No active recording to stop.".to_string())?
     };
 
+    active.stopping.store(true, Ordering::Relaxed);
     let duration_secs = active.started_at.elapsed().as_secs_f64();
 
-    // Stop video, input tracking, and audio together
     let _ = active.child.write(b"q\n");
     let event_count = tracker.stop_and_save(&active.events_path)?;
     let audio_files = active.audio_session.map(|s| s.stop()).unwrap_or_default();
 
     let _ = tokio::time::timeout(Duration::from_secs(5), active.terminated_rx).await;
+
+    let video_exists = Path::new(&active.video_path).exists()
+        && std::fs::metadata(&active.video_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+    if !video_exists {
+        for wav in &audio_files {
+            let _ = std::fs::remove_file(wav);
+        }
+        return Err("Capture stopped before any video frames were written.".into());
+    }
 
     let audio_tracks = audio_files.len();
 

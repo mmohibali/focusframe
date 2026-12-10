@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::path::PathBuf;
 use std::time::UNIX_EPOCH;
+use tauri::{AppHandle, Manager};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -14,14 +15,19 @@ pub struct RecordingEntry {
     pub format: String,
 }
 
-pub fn recordings_dir() -> PathBuf {
-    std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("recordings")
+/// Resolves a permanent, writable recordings directory (`Videos\FocusFrame`)
+/// that works identically in dev mode and standalone installed builds.
+pub fn recordings_dir(app: &AppHandle) -> PathBuf {
+    let base = app
+        .path()
+        .video_dir()
+        .or_else(|_| app.path().app_local_data_dir())
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    base.join("FocusFrame")
 }
 
-pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
-    let dir = recordings_dir();
+pub fn list_recordings(app: &AppHandle) -> Result<Vec<RecordingEntry>, String> {
+    let dir = recordings_dir(app);
     if !dir.exists() {
         return Ok(vec![]);
     }
@@ -49,7 +55,6 @@ pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
             .unwrap_or("recording.mp4")
             .to_string();
 
-        // Skip intermediate unmuxed or temporary export files
         if name.ends_with("_video.mp4") || name.contains("_export_tmp_") {
             continue;
         }
@@ -86,7 +91,6 @@ pub fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
         });
     }
 
-    // Newest files first
     entries.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
     Ok(entries)
 }

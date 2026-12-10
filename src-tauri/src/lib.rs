@@ -28,8 +28,14 @@ fn list_capture_targets() -> CaptureTargetsSnapshot {
 }
 
 #[tauri::command]
-fn list_recordings() -> Result<Vec<RecordingEntry>, String> {
-    library::list_recordings()
+fn list_recordings(app: AppHandle) -> Result<Vec<RecordingEntry>, String> {
+    library::list_recordings(&app)
+}
+
+#[tauri::command]
+fn open_recordings_folder(app: AppHandle) -> Result<(), String> {
+    let dir = library::recordings_dir(&app);
+    exporter::open_folder(&dir)
 }
 
 #[tauri::command]
@@ -62,8 +68,12 @@ fn trigger_manual_zoom(tracker: State<'_, InputTracker>) -> Result<u64, String> 
 }
 
 #[tauri::command]
-fn start_export(state: State<'_, ExportState>, config: ExportConfig) -> Result<String, String> {
-    exporter::start(&state, config)
+fn start_export(
+    app: AppHandle,
+    state: State<'_, ExportState>,
+    config: ExportConfig,
+) -> Result<String, String> {
+    exporter::start(&app, &state, config)
 }
 
 #[tauri::command]
@@ -112,6 +122,7 @@ pub fn run() {
             list_audio_sources,
             list_capture_targets,
             list_recordings,
+            open_recordings_folder,
             load_telemetry,
             start_recording,
             stop_recording,
