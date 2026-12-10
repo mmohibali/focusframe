@@ -18,6 +18,7 @@ import {
   MousePointerClick,
   RotateCcw,
   FolderOpen,
+  FolderInput,
   Play,
 } from "lucide-react";
 import type {
@@ -34,6 +35,7 @@ import "./App.css";
 const STORAGE_KEYS = {
   recordHotkey: "focusframe.hotkey.record",
   zoomHotkey: "focusframe.hotkey.zoom",
+  saveDir: "focusframe.saveDir",
 };
 
 const DEFAULT_HOTKEYS = {
@@ -81,6 +83,12 @@ function App() {
   const [selectedWindowHwnd, setSelectedWindowHwnd] = useState<number | null>(null);
   const [hideCursor, setHideCursor] = useState(false);
 
+  // Save location (defaults to C:\Users\<You>\Videos\FocusFrame when customSaveDir is empty)
+  const [defaultSaveDir, setDefaultSaveDir] = useState("");
+  const [customSaveDir, setCustomSaveDir] = useState(
+    () => localStorage.getItem(STORAGE_KEYS.saveDir) || ""
+  );
+
   // Audio routing
   const [audioSources, setAudioSources] = useState<AudioSourcesSnapshot>({
     microphones: [],
@@ -120,8 +128,11 @@ function App() {
   } | null>(null);
   const [recentRecordings, setRecentRecordings] = useState<RecordingEntry[]>([]);
 
-  const refreshRecordings = () => {
-    invoke<RecordingEntry[]>("list_recordings")
+  const refreshRecordings = (dirOverride?: string) => {
+    const dir = dirOverride !== undefined ? dirOverride : customSaveDir;
+    invoke<RecordingEntry[]>("list_recordings", {
+      saveDir: dir.trim() || null,
+    })
       .then((list) => setRecentRecordings(list))
       .catch(() => {});
   };
@@ -159,8 +170,13 @@ function App() {
       .catch((err) => setError(String(err)))
       .finally(() => setProbing(false));
 
+    invoke<string>("get_default_recordings_dir")
+      .then((dir) => setDefaultSaveDir(dir))
+      .catch(() => {});
+
     refreshSources();
     refreshRecordings();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -197,12 +213,36 @@ function App() {
   }, [bindingField]);
 
   const activeEncoder = hw?.availableEncoders.find((e) => e.id === selectedEncoder);
+  const activeSaveDir = customSaveDir.trim() || defaultSaveDir || "Videos\\FocusFrame";
 
   const toggleAppPid = (pid: number) => {
     setSelectedAppPids((prev) =>
       prev.includes(pid) ? prev.filter((id) => id !== pid) : [...prev, pid]
     );
   };
+
+  async function handleChooseSaveDir() {
+    if (isRecording) return;
+    try {
+      const chosen = await invoke<string | null>("pick_recordings_folder", {
+        initialDir: customSaveDir.trim() || defaultSaveDir || null,
+      });
+      if (chosen) {
+        setCustomSaveDir(chosen);
+        localStorage.setItem(STORAGE_KEYS.saveDir, chosen);
+        refreshRecordings(chosen);
+      }
+    } catch (err) {
+      setError(String(err));
+    }
+  }
+
+  function handleResetSaveDir() {
+    if (isRecording) return;
+    setCustomSaveDir("");
+    localStorage.removeItem(STORAGE_KEYS.saveDir);
+    refreshRecordings("");
+  }
 
   async function handleStart() {
     if (!hw || !selectedEncoder || !selectedCapture || isRecording || isFinalizing) return;
@@ -227,6 +267,7 @@ function App() {
           encoder: selectedEncoder,
           captureMethod: selectedCapture,
           hideCursor,
+          saveDir: customSaveDir.trim() || null,
           target: {
             kind: targetKind,
             monitorIndex: selectedMonitorIdx,
@@ -820,22 +861,62 @@ function App() {
         )}
 
         {!isRecording && (
-          <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200">
+          <section className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-4 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-zinc-200 shrink-0">
                 <FolderOpen className="w-3.5 h-3.5 text-indigo-400" />
-                Recent Recordings (Videos\FocusFrame)
+                Save Folder &amp; Recordings
               </span>
-              <button
-                onClick={() => invoke("open_recordings_folder").catch(() => {})}
-                className="text-[11px] text-indigo-400 hover:text-indigo-300 cursor-pointer"
-              >
-                Open Folder
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  onClick={handleChooseSaveDir}
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950 hover:bg-zinc-900 border border-zinc-700 text-[11px] text-zinc-200 cursor-pointer"
+                >
+                  <FolderInput className="w-3 h-3 text-indigo-400" />
+                  Change Folder
+                </button>
+                {customSaveDir.trim() !== "" && (
+                  <button
+                    onClick={handleResetSaveDir}
+                    title={`Reset to default (${defaultSaveDir || "Videos\\FocusFrame"})`}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-950 hover:bg-zinc-900 border border-zinc-700 text-[11px] text-amber-300 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Reset
+                  </button>
+                )}
+                <button
+                  onClick={() =>
+                    invoke("open_recordings_folder", {
+                      saveDir: customSaveDir.trim() || null,
+                    }).catch(() => {})
+                  }
+                  className="text-[11px] text-indigo-400 hover:text-indigo-300 cursor-pointer"
+                >
+                  Open Folder
+                </button>
+              </div>
             </div>
+
+            <div
+              title={activeSaveDir}
+              className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-950 border border-zinc-800/80 text-[11px]"
+            >
+              <span className="font-mono text-zinc-300 truncate">{activeSaveDir}</span>
+              <span
+                className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
+                  customSaveDir.trim()
+                    ? "bg-amber-500/15 text-amber-300"
+                    : "bg-zinc-800 text-zinc-400"
+                }`}
+              >
+                {customSaveDir.trim() ? "Custom" : "Default"}
+              </span>
+            </div>
+
             {recentRecordings.length === 0 ? (
               <p className="text-xs text-zinc-500">
-                No recordings in Videos\FocusFrame yet. Hit Start Recording to create your first clip.
+                No recordings in this folder yet. Hit Start Recording to create your first clip.
               </p>
             ) : (
               <div className="max-h-32 overflow-y-auto space-y-1.5">

@@ -126,7 +126,7 @@ pub fn start(app: &AppHandle, state: &ExportState, config: ExportConfig) -> Resu
     let parent_dir = source_path
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(|| crate::capture::library::recordings_dir(app));
+        .unwrap_or_else(|| crate::capture::library::default_recordings_dir(app));
     let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())

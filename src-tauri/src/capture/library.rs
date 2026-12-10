@@ -15,9 +15,8 @@ pub struct RecordingEntry {
     pub format: String,
 }
 
-/// Resolves a permanent, writable recordings directory (`Videos\FocusFrame`)
-/// that works identically in dev mode and standalone installed builds.
-pub fn recordings_dir(app: &AppHandle) -> PathBuf {
+/// Default recordings folder (`C:\Users\<You>\Videos\FocusFrame`).
+pub fn default_recordings_dir(app: &AppHandle) -> PathBuf {
     let base = app
         .path()
         .video_dir()
@@ -26,8 +25,22 @@ pub fn recordings_dir(app: &AppHandle) -> PathBuf {
     base.join("FocusFrame")
 }
 
-pub fn list_recordings(app: &AppHandle) -> Result<Vec<RecordingEntry>, String> {
-    let dir = recordings_dir(app);
+/// Resolves either the user's chosen save folder or the default `Videos\FocusFrame` directory.
+pub fn resolve_recordings_dir(app: &AppHandle, custom_dir: Option<&str>) -> PathBuf {
+    if let Some(dir) = custom_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_recordings_dir(app)
+}
+
+pub fn list_recordings(
+    app: &AppHandle,
+    custom_dir: Option<&str>,
+) -> Result<Vec<RecordingEntry>, String> {
+    let dir = resolve_recordings_dir(app, custom_dir);
     if !dir.exists() {
         return Ok(vec![]);
     }

@@ -10,6 +10,7 @@ use capture::library::{self, RecordingEntry};
 use capture::recorder::{self, RecorderState, RecordingConfig, RecordingResult};
 use capture::targets::{list_capture_targets as enumerate_targets, CaptureTargetsSnapshot};
 use input::tracker::InputTracker;
+use std::path::PathBuf;
 use tauri::{AppHandle, State};
 
 #[tauri::command]
@@ -28,13 +29,41 @@ fn list_capture_targets() -> CaptureTargetsSnapshot {
 }
 
 #[tauri::command]
-fn list_recordings(app: AppHandle) -> Result<Vec<RecordingEntry>, String> {
-    library::list_recordings(&app)
+fn get_default_recordings_dir(app: AppHandle) -> String {
+    library::default_recordings_dir(&app)
+        .to_string_lossy()
+        .to_string()
 }
 
 #[tauri::command]
-fn open_recordings_folder(app: AppHandle) -> Result<(), String> {
-    let dir = library::recordings_dir(&app);
+async fn pick_recordings_folder(initial_dir: Option<String>) -> Option<String> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Select Recording Save Folder");
+    if let Some(dir) = initial_dir {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.exists() {
+                dialog = dialog.set_directory(path);
+            }
+        }
+    }
+    dialog
+        .pick_folder()
+        .await
+        .map(|handle| handle.path().to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn list_recordings(
+    app: AppHandle,
+    save_dir: Option<String>,
+) -> Result<Vec<RecordingEntry>, String> {
+    library::list_recordings(&app, save_dir.as_deref())
+}
+
+#[tauri::command]
+fn open_recordings_folder(app: AppHandle, save_dir: Option<String>) -> Result<(), String> {
+    let dir = library::resolve_recordings_dir(&app, save_dir.as_deref());
     exporter::open_folder(&dir)
 }
 
@@ -121,6 +150,8 @@ pub fn run() {
             probe_hardware,
             list_audio_sources,
             list_capture_targets,
+            get_default_recordings_dir,
+            pick_recordings_folder,
             list_recordings,
             open_recordings_folder,
             load_telemetry,

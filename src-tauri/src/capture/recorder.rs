@@ -21,6 +21,7 @@ pub struct RecordingConfig {
     pub encoder: String,
     pub capture_method: String,
     pub hide_cursor: bool,
+    pub save_dir: Option<String>,
     pub target: CaptureTargetConfig,
     pub audio: AudioCaptureConfig,
 }
@@ -114,7 +115,8 @@ pub fn start(
 
     let resolved = resolve_capture_region(&config.target)?;
 
-    let recordings_dir = crate::capture::library::recordings_dir(app);
+    let recordings_dir =
+        crate::capture::library::resolve_recordings_dir(app, config.save_dir.as_deref());
     std::fs::create_dir_all(&recordings_dir)
         .map_err(|e| format!("Failed to create recordings directory: {e}"))?;
 
