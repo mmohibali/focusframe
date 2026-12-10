@@ -39,6 +39,7 @@ import {
   sampleCursorStateAt,
 } from "../engine/visualEffects";
 import { renderStudioFrame } from "../engine/canvasRenderer";
+import { FocusFrameLogo } from "./FocusFrameLogo";
 
 interface CanvasStudioProps {
   videoPath: string;
@@ -210,19 +211,15 @@ export function CanvasStudio({
   const [isPlaying, setIsPlaying] = useState(false);
   const [liveScale, setLiveScale] = useState(1);
 
-  // Sidebar tab
   const [activeTab, setActiveTab] = useState<"zoom" | "style">("zoom");
 
-  // Global zoom & spring settings
   const [zoomScale, setZoomScale] = useState(1.8);
   const [manualOnly, setManualOnly] = useState(false);
   const [springPreset, setSpringPreset] = useState<"snappy" | "balanced" | "cinematic">("balanced");
   const [keyframes, setKeyframes] = useState<ZoomKeyframe[]>([]);
 
-  // Phase 7 Visual Polish & Layout settings
   const [style, setStyle] = useState<StudioStyleConfig>(DEFAULT_STUDIO_STYLE);
 
-  // Per-keyframe selection, timeline drag, and canvas interaction mode
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [canvasMode, setCanvasMode] = useState<CanvasInteractionMode>("none");
   const [dragState, setDragState] = useState<TimelineDragState | null>(null);
@@ -230,7 +227,6 @@ export function CanvasStudio({
   const boxDragRef = useRef<BoxDragState | null>(null);
   const frameMoveRef = useRef<FrameMoveDragState | null>(null);
 
-  // Phase 8 Export modal & pipeline state
   const [exportOpen, setExportOpen] = useState(false);
   const [exportFormat, setExportFormat] = useState<"mp4" | "gif">("mp4");
   const [exportFps, setExportFps] = useState<number>(60);
@@ -254,7 +250,6 @@ export function CanvasStudio({
     [keyframes, selectedId]
   );
 
-  // Load companion .events.json telemetry
   useEffect(() => {
     setTelemetry(null);
     setLoadError(null);
@@ -288,7 +283,6 @@ export function CanvasStudio({
 
   const effectiveDurationMs = Math.max(durationMs, telemetry?.durationMs ?? 0, 1000);
 
-  // Bake deterministic 60 FPS spring camera & smoothed cursor tracks
   const bakedTrack = useMemo(
     () => bakeCameraTrack(effectiveDurationMs, keyframes, SPRING_PRESETS[springPreset], 60),
     [effectiveDurationMs, keyframes, springPreset]
@@ -464,7 +458,6 @@ export function CanvasStudio({
     setLiveScale(cam.scale);
   };
 
-  // 60 FPS playback loop
   useEffect(() => {
     let rafId = 0;
 
@@ -493,7 +486,6 @@ export function CanvasStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bakedTrack, bakedCursor, style, canvasMode, selectedKeyframe]);
 
-  // Spacebar play/pause + Esc/Enter to exit canvas interaction mode
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (exportOpen) return;
@@ -520,7 +512,6 @@ export function CanvasStudio({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [exportOpen]);
 
-  // Handle timeline drag to resize or move a zoom block
   useEffect(() => {
     if (!dragState) return;
 
@@ -947,7 +938,6 @@ export function CanvasStudio({
     }
   }
 
-  // Deterministic frame-by-frame Canvas -> Raw RGBA IPC -> FFmpeg pipe export
   async function handleRunExport() {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0 || video.duration <= 0) {
@@ -1028,7 +1018,6 @@ export function CanvasStudio({
         setExportProgress(pct);
         setExportStatus(`Rendering frame ${i + 1} / ${totalFrames} (${pct}%)`);
 
-        // Yield every few frames so UI progress bar and Cancel button stay responsive
         if (i % 4 === 0) {
           await new Promise((r) => window.setTimeout(r, 0));
         }
@@ -1095,6 +1084,7 @@ export function CanvasStudio({
             <ArrowLeft className="w-3.5 h-3.5" />
             Recorder
           </button>
+          <FocusFrameLogo className="w-7 h-7" />
           <div className="min-w-0">
             <h2 className="text-sm font-semibold truncate">{fileName}</h2>
             <p className="text-[11px] text-zinc-400">
@@ -1894,7 +1884,7 @@ export function CanvasStudio({
         </div>
       </footer>
 
-      {/* Phase 8 Export Modal */}
+      {/* Export Modal */}
       {exportOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl bg-zinc-900 border border-zinc-800 shadow-2xl p-5 space-y-4">
@@ -1913,7 +1903,6 @@ export function CanvasStudio({
               )}
             </div>
 
-            {/* Format */}
             <div className="space-y-1.5">
               <label className="block text-xs text-zinc-400">Output Format</label>
               <div className="grid grid-cols-2 gap-2">
@@ -1949,7 +1938,6 @@ export function CanvasStudio({
               </div>
             </div>
 
-            {/* Frame Rate */}
             <div className="space-y-1.5">
               <label className="block text-xs text-zinc-400">Export Frame Rate</label>
               <div className="grid grid-cols-2 gap-2">
@@ -1970,7 +1958,6 @@ export function CanvasStudio({
               </div>
             </div>
 
-            {/* MP4 Encoder + Save Strategy */}
             {exportFormat === "mp4" && (
               <>
                 <div className="space-y-1.5">
@@ -2040,7 +2027,6 @@ export function CanvasStudio({
               </>
             )}
 
-            {/* Progress Bar */}
             {isExporting && (
               <div className="space-y-1.5 pt-1">
                 <div className="h-2 w-full rounded-full bg-zinc-800 overflow-hidden">
@@ -2080,7 +2066,6 @@ export function CanvasStudio({
               </div>
             )}
 
-            {/* Modal Actions */}
             <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-800">
               {isExporting ? (
                 <button
